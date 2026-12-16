@@ -1,0 +1,443 @@
+"""Inventory v1 (`scan`): bounded breadth-first delimiter listing below one root (S1–S4).
+
+Classification uses names only. Each successfully listed prefix yields one entry; direct
+files of ``file-group`` and ``mixed`` prefixes become separate ``file`` entries so that
+every file is an individually selectable candidate with a path relative to the root.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+from lake_discover._store import (
+    FLAGGED,
+    LIMITS,
+    REF_NAME,
+    Budget,
+    BudgetExhausted,
+    OperationFailed,
+    lsd,
+    parse_endpoint,
+    parse_root,
+    plan_root,
+    pooled,
+    representable,
+    safe_path,
+    validate_budget,
+)
+from lake_discover.documents import exact_keys, expect, string_list
+
+PAGE_SIZE = 1000  # S3 server page; one delimiter call costs ceil(children / PAGE_SIZE) HTTP requests
+MARKER_DIRS = {"_delta_log/": "delta", "metadata/": "iceberg"}
+DELTA_COMMIT = re.compile(r"^[0-9]{20}\.json$")  # legacy 10-digit commit names are a known limit
+ICEBERG_META = re.compile(r"\.metadata\.json$")
+HIVE_SEGMENT = re.compile(r"^[^/=]+=[^/=]+$")  # exactly one '=' and two non-empty parts
+NUMERIC = re.compile(r"^[0-9]+(-[0-9]+)*$")
+TABLE_KINDS = ("conflict", "delta", "iceberg")  # a table format is evidenced at this level: nothing below is a loose file
+KINDS = (
+    "conflict", "delta", "delta-marker", "iceberg", "iceberg-marker",
+    "hive", "numeric", "file-group", "mixed", "unknown", "empty", "file",
+)
+STATUSES = ("candidate", "blocked", "uncertain", *FLAGGED)
+INVENTORY_KEYS = (
+    "version", "type", "generated", "root", "connection", "status", "reason",
+    "listing_only", "budget", "used", "unvisited", "candidates",
+)
+
+
+def classify(objs: list[str], dirs: list[str]) -> tuple[str, str, list[str], str | None, list[str], bool]:
+    """Classify one prefix from its children (S1, top-down): (kind, status, evidence, marker, keys, expand).
+
+    ``dirs`` are ``sub/`` names. A Delta or Iceberg hint stops the prefix; two hints at one level are a
+    conflict that needs no confirmation, and a direct ``*.metadata.json`` makes listing ``metadata/``
+    redundant. A single marker directory is confirmed by listing only that directory.
+    """
+    delta = "_delta_log/" in dirs
+    direct = [n for n in objs if ICEBERG_META.search(n)]
+    folder = "metadata/" in dirs
+    if delta and (direct or folder):
+        hints = " and ".join(["_delta_log/"] + (["*.metadata.json"] if direct else []) + (["metadata/"] if folder else []))
+        return "conflict", "blocked", [f"Delta and Iceberg hints at this level: {hints}"], None, [], False
+    if delta:
+        return "delta", "candidate", ["marker directory _delta_log/"], "_delta_log/", [], False
+    if direct:
+        return "iceberg", "candidate", [f"*.metadata.json at this level: {len(direct)}"], None, [], False
+    if folder:
+        return "iceberg", "candidate", ["marker directory metadata/"], "metadata/", [], False
+    names = [d[:-1] for d in dirs]
+    if dirs and not objs:
+        if all(HIVE_SEGMENT.fullmatch(n) for n in names):
+            keys = sorted({n.split("=")[0] for n in names})
+            if len(names) == 1:
+                return "hive", "uncertain", ["1 key=value child; too few children to test agreement"], None, keys, False
+            if len(keys) == 1:
+                return "hive", "candidate", [f"key=value children: {len(names)}, keys {keys}; deeper levels not inspected"], None, keys, False
+            return "mixed", "candidate", [f"key=value children with different keys {keys}"], None, [], True
+        if all(NUMERIC.fullmatch(n) for n in names):
+            return "numeric", "uncertain", [f"numeric children: {len(names)}; partition names unknown"], None, [], False
+        hive = [n for n in names if HIVE_SEGMENT.fullmatch(n)]
+        if hive:
+            return "mixed", "candidate", [f"key=value children: {len(hive)}, beside other directories: {len(names) - len(hive)}"], None, [], True
+        return "unknown", "candidate", [f"child directories: {len(names)}"], None, [], True
+    if objs and not dirs:
+        return "file-group", "candidate", [f"files: {len(objs)}; whether they belong together is not visible from names"], None, [], False
+    if objs and dirs:
+        return "mixed", "candidate", [f"files: {len(objs)}, beside directories: {len(dirs)}"], None, [], True
+    return "empty", "uncertain", ["no objects and no directories; empty or non-existent, a listing cannot tell"], None, [], False
+
+
+def file_entry(prefix: str, name: str) -> dict[str, Any]:
+    """One direct file as its own candidate; the extension is a hint, not a content check."""
+    if name.lower().endswith(".parquet"):
+        fmt, evidence = "parquet", ".parquet"
+    else:
+        fmt, evidence = "unknown", f".{name.rsplit('.', 1)[-1]}" if "." in name else "no extension"
+    return {"path": prefix + name, "kind": "file", "format": fmt, "status": "candidate", "evidence": [evidence]}
+
+
+async def _confirm(store: Any, item: tuple[str, str, int, str, dict[str, Any]], budget: Budget, max_depth: int, local: Path | None) -> list[str]:
+    """Confirm one marker directory by listing only it; returns root-relative prefixes left unvisited.
+
+    ``item`` is (store prefix, root-relative prefix, depth, marker directory, entry); one of at most
+    ``concurrency`` such confirmations runs at a time, admitted in path order after the level's listings.
+    """
+    prefix, rel, depth, marker, entry = item
+    target = prefix + marker
+    if depth + 1 > max_depth:
+        entry["status"] = "incomplete"
+        entry["evidence"].append(f"depth budget {max_depth} reached before {marker} could be inspected")
+        return [rel + marker]
+    try:
+        objs, dirs = await budget.run(lsd, store, target)
+    except BudgetExhausted as e:
+        budget.stop = budget.stop or str(e)
+        entry["status"] = "incomplete"
+        entry["evidence"].append(f"budget exhausted before {marker} could be inspected")
+        return [rel + marker]
+    except OperationFailed as e:
+        entry["status"] = e.status
+        if e.http_status:
+            entry["http_status"] = e.http_status
+        entry["evidence"].append(f"{marker} could not be listed: {e.message}")
+        return []
+    names = [o["name"] for o in representable(objs, dirs, target, local)[0]]
+    if entry["kind"] == "delta":
+        commits = sorted(n for n in names if DELTA_COMMIT.fullmatch(n))
+        if commits:
+            entry["evidence"].append(f"commit files in {marker}: {len(commits)}, newest {commits[-1]}")
+        else:
+            entry.update(kind="delta-marker", status="blocked")
+            entry["evidence"].append(
+                f"no commit file in {marker}, other entries: {len(names)}; damaged or in progress, no raw-file fallback"
+            )
+    else:
+        metas = [n for n in names if ICEBERG_META.search(n)]
+        if metas:
+            entry["evidence"].append(f"*.metadata.json in {marker}: {len(metas)}")
+        else:
+            entry.update(kind="iceberg-marker", status="uncertain")
+            entry["evidence"].append(
+                f"{marker} without *.metadata.json, other entries: {len(names)}; the directory alone is no proof"
+            )
+    return []
+
+
+async def _list_prefix(
+    store: Any, base: str, prefix: str, depth: int, budget: Budget, max_depth: int, local: Path | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[tuple[str, int]], list[str], str | None]:
+    """List one prefix → (entry or None when unvisited, file entries, next prefixes, skipped, marker).
+
+    ``prefix`` addresses the store, ``base`` is the scan root inside it; reported paths are relative to ``base``.
+    """
+    rel = prefix[len(base) :]
+    try:
+        objs, dirs = await budget.run(lsd, store, prefix)
+    except BudgetExhausted as e:
+        budget.stop = budget.stop or str(e)
+        return None, [], [], [rel or "."], None
+    except OperationFailed as e:
+        entry: dict[str, Any] = {
+            "path": rel or ".", "kind": "unknown", "status": e.status,
+            "evidence": [f"listing failed; not an empty prefix: {e.message}"],
+        }
+        if e.http_status:
+            entry["http_status"] = e.http_status
+        return entry, [], [], [], None
+    objs, dirs, dropped = representable(objs, dirs, prefix, local)
+    children = len(objs) + len(dirs) + dropped
+    kind, status, evidence, marker, keys, expand = classify([o["name"] for o in objs], dirs)
+    entry = {"path": rel or ".", "kind": kind, "status": status, "children": children}
+    if keys:
+        entry["partition_keys"] = keys
+    entry["evidence"] = evidence
+    if children >= PAGE_SIZE:
+        evidence.append(f"children: {children}; at least {math.ceil(children / PAGE_SIZE)} HTTP requests inside this one call")
+    if dropped:
+        entry["status"] = "incomplete"
+        evidence.append(
+            f"{dropped} child name(s) not safely representable or symlink(s) not followed; this prefix is incomplete"
+        )
+    files = [file_entry(rel, o["name"]) for o in objs] if kind in ("file-group", "mixed") else []
+    next_prefixes: list[tuple[str, int]] = []
+    skipped: list[str] = []
+    if expand and dirs:
+        if depth >= max_depth:
+            entry["status"] = "incomplete"
+            evidence.append(f"depth budget {max_depth} reached; child directories not expanded: {len(dirs)}")
+            skipped += [rel + d for d in dirs]
+        else:
+            next_prefixes = [(prefix + d, depth + 1) for d in dirs]
+    return entry, files, next_prefixes, skipped, marker
+
+
+DEFAULT_LIMITS = {"max_calls": 1000, "max_depth": 25, "deadline_s": 120.0, "call_timeout_s": 30.0, "concurrency": 8}
+
+
+async def scan_store(
+    store: Any,
+    prefix: str = "",
+    *,
+    root: str,
+    connection: dict[str, Any],
+    local: Path | None = None,
+    max_calls: int = 1000,
+    max_depth: int = 25,
+    deadline_s: float = 120.0,
+    call_timeout_s: float = 30.0,
+    concurrency: int = 8,
+) -> dict[str, Any]:
+    """Breadth-first listing below ``prefix`` inside ``store``; paths are relative to that prefix."""
+    limits = {"max_calls": max_calls, "max_depth": max_depth, "deadline_s": deadline_s, "call_timeout_s": call_timeout_s, "concurrency": concurrency}
+    validate_budget(**limits)
+    budget = Budget(max_calls, deadline_s, call_timeout_s)
+    entries: list[dict[str, Any]] = []
+    unvisited: list[str] = []
+    pending = [(prefix, 0)]
+    while pending:
+        level, pending = sorted(pending), []  # path order decides what a tight budget still reaches
+        listed = await pooled(
+            limits["concurrency"], level,
+            lambda item: _list_prefix(store, prefix, item[0], item[1], budget, limits["max_depth"], local),
+        )
+        confirmations: list[tuple[str, str, int, str, dict[str, Any]]] = []
+        for (p, depth), result in zip(level, listed, strict=True):
+            entry, files, next_prefixes, skipped, marker = result
+            if entry is None:
+                unvisited.append(skipped[0])
+                continue
+            entries.append(entry)
+            entries.extend(files)
+            unvisited.extend(skipped)
+            pending.extend(next_prefixes)
+            if marker:
+                confirmations.append((p, entry["path"] if entry["path"] != "." else "", depth, marker, entry))
+        # the level's confirmations come after its listings, admitted in path order: the last
+        # affordable call goes to the same prefix whatever the response timings
+        for skipped in await pooled(
+            limits["concurrency"], confirmations,
+            lambda item: _confirm(store, item, budget, limits["max_depth"], local),
+        ):
+            unvisited.extend(skipped)
+    entries.sort(key=lambda e: (e["path"] != ".", e["path"]))
+    flagged: dict[str, int] = {}
+    for e in entries:
+        if e["status"] in FLAGGED:
+            flagged[e["status"]] = flagged.get(e["status"], 0) + 1
+    parts = [
+        p
+        for p in (
+            budget.stop,
+            f"{flagged} flagged entries" if flagged else None,
+            f"{len(unvisited)} prefix(es) not visited" if unvisited else None,
+        )
+        if p
+    ]
+    return {
+        "version": 1,
+        "type": "inventory",
+        "generated": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        "root": root,
+        "connection": connection,
+        "status": "incomplete" if parts else "complete",
+        "reason": "; ".join(parts) or None,
+        "listing_only": True,
+        "budget": {k: limits[k] for k in LIMITS},
+        "used": budget.used(),
+        "unvisited": sorted(unvisited),
+        "candidates": entries,
+    }
+
+
+async def _unwrap(coro: Any) -> Any:
+    """Await structured work; a single escaped child exception leaves the group as itself."""
+    try:
+        return await coro
+    except BaseExceptionGroup as group:  # TaskGroup wraps child failures; none is expected to escape
+        if len(group.exceptions) == 1 and isinstance(group.exceptions[0], Exception):
+            raise group.exceptions[0] from None
+        raise
+
+
+def _unopenable_root(spec: Any, limits: dict[str, Any]) -> dict[str, Any]:
+    root: dict[str, Any] = {
+        "path": ".", "kind": "unknown", "status": "not-found",
+        "evidence": ["listing failed; not an empty prefix: the root cannot be opened"],
+    }
+    return {
+        "version": 1, "type": "inventory",
+        "generated": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        "root": spec.root, "connection": spec.connection,
+        "status": "incomplete", "reason": "{'not-found': 1} flagged entries", "listing_only": True,
+        "budget": {k: limits[k] for k in LIMITS}, "used": {"calls": 0, "elapsed_s": 0.0},
+        "unvisited": [], "candidates": [root],
+    }
+
+
+CONNECTION_KEYS = ("store", "ref", "endpoint")
+USED_KEYS = ("calls", "elapsed_s")
+
+
+def check_connection(doc: dict[str, Any], where: str) -> dict[str, Any]:
+    """Connection block of an artifact: store, an optional public reference, a bare S3 origin or none."""
+    exact_keys(doc, CONNECTION_KEYS, (), where)
+    store = expect(doc, "store", str)
+    if store not in ("file", "s3"):
+        raise ValueError(f"{where}: store must be file or s3")
+    if expect(doc, "ref", str, none=True) is not None and not REF_NAME.fullmatch(doc["ref"]):
+        raise ValueError(f"{where}: invalid reference name")
+    endpoint = expect(doc, "endpoint", str, none=True)
+    if store == "file":
+        if endpoint is not None:
+            raise ValueError(f"{where}: a file connection has no endpoint")
+    elif endpoint is not None:
+        try:
+            bare = parse_endpoint(endpoint, allow_http=True) == endpoint
+        except ValueError:
+            bare = False
+        if not bare:
+            raise ValueError(f"{where}: endpoint must be a bare origin")
+    return doc
+
+
+def check_root(root: str, store: str) -> None:
+    """The artifact root is the canonical lexical form of a local directory or an S3 prefix of the given store.
+
+    No filesystem access: a saved inventory or finding stays valid offline, even when the lake
+    has since moved or become a symbolic link; that is checked at run time by ``plan_root``.
+    """
+    try:
+        kind, label, _ = parse_root(root)
+    except ValueError:
+        raise ValueError("root is not a canonical local directory or s3://bucket/prefix/") from None
+    if kind != store or label != root:
+        raise ValueError("root is not the canonical form for its connection store")
+
+
+def validate_inventory(doc: dict[str, Any]) -> dict[str, Any]:
+    """Strict inventory v1 shape (P1): unknown versions, types, fields and combinations fail."""
+    if isinstance(doc, dict) and doc.get("version") in (0, "0"):
+        raise ValueError("inventory version 0 is no longer supported; scan again")
+    exact_keys(doc, INVENTORY_KEYS, (), "inventory")
+    if expect(doc, "version", int) != 1 or expect(doc, "type", str) != "inventory":
+        raise ValueError("unsupported inventory version or type; scan again with this version")
+    expect(doc, "generated", str)
+    root = expect(doc, "root", str)
+    if expect(doc, "listing_only", bool) is not True:
+        raise ValueError("inventory must be listing_only")
+    connection = check_connection(expect(doc, "connection", dict), "connection")
+    check_root(root, connection["store"])
+    validate_budget(**exact_keys(expect(doc, "budget", dict), LIMITS, (), "budget"))
+    used = exact_keys(expect(doc, "used", dict), USED_KEYS, (), "used")
+    if expect(used, "calls", int) < 0 or not math.isfinite(expect(used, "elapsed_s", int, float)) or used["elapsed_s"] < 0:
+        raise ValueError("used counters must be non-negative and finite")
+    string_list(doc["unvisited"], "unvisited")
+    if expect(doc, "status", str) not in ("complete", "incomplete"):
+        raise ValueError("inventory status must be complete or incomplete")
+    expect(doc, "reason", str, none=True)
+    if (doc["status"] == "complete") != (doc["reason"] is None and not doc["unvisited"]):
+        raise ValueError("inventory status and reason do not agree")
+    candidates = doc["candidates"]
+    if not isinstance(candidates, list):
+        raise ValueError("field 'candidates' must be a list")
+    paths: set[str] = set()
+    for c in candidates:
+        _candidate(c)
+        if c["path"] in paths:
+            raise ValueError("duplicate candidate path in inventory")
+        paths.add(c["path"])
+    if "." not in paths:
+        raise ValueError("inventory has no root candidate")
+    return doc
+
+
+def _candidate(c: dict[str, Any]) -> None:
+    exact_keys(c, ("path", "kind", "status", "evidence"), ("children", "format", "partition_keys", "http_status"), "candidate")
+    path, kind = expect(c, "path", str), expect(c, "kind", str)
+    if kind not in KINDS or expect(c, "status", str) not in STATUSES:
+        raise ValueError("unknown candidate kind or status")
+    string_list(c["evidence"], "evidence", non_empty=True)
+    if kind == "file":
+        fmt = expect(c, "format", str)
+        if not safe_path(path, directory=False) or (fmt == "parquet") != path.lower().endswith(".parquet") or fmt not in ("parquet", "unknown"):
+            raise ValueError("file candidates need a relative file path and a format that matches the .parquet suffix")
+        if "children" in c or "partition_keys" in c:
+            raise ValueError("file candidates have no children or partition keys")
+    else:
+        if not safe_path(path, directory=True) or "format" in c:
+            raise ValueError("prefix candidates need a relative directory path and no format")
+    if "children" in c:
+        expect(c, "children", int)
+    if "partition_keys" in c and (kind != "hive" or len(string_list(c["partition_keys"], "partition_keys")) != 1):
+        raise ValueError("only hive hints carry exactly one partition key")
+    if "http_status" in c and not 100 <= expect(c, "http_status", int) <= 599:
+        raise ValueError("http_status must be a 3-digit code")
+
+
+def select_candidate(inventory: dict[str, Any], path: str) -> dict[str, Any]:
+    """The one explicit selection (I1): a Parquet file candidate or a hive hint."""
+    matches = [c for c in inventory["candidates"] if c["path"] == path] if isinstance(path, str) else []
+    if len(matches) != 1 or not safe_path(path, directory=matches[0]["kind"] != "file"):
+        raise ValueError("selection path must name exactly one inventory candidate by its relative path")
+    c = matches[0]
+    allowed = (
+        c["kind"] == "file" and c["format"] == "parquet" and c["status"] == "candidate"
+    ) or (c["kind"] == "hive" and c["status"] in ("candidate", "uncertain"))
+    if not allowed:
+        raise ValueError(
+            "only a Parquet file candidate or a hive hint (candidate|uncertain) can be inspected; "
+            "groups, other kinds and entries below a stop cannot"
+        )
+    return c
+
+
+async def scan(
+    root: str,
+    *,
+    connection_ref: str | None = None,
+    endpoint_url: str | None = None,
+    allow_http: bool = False,
+    max_calls: int = 1000,
+    max_depth: int = 25,
+    deadline_s: float = 120.0,
+    call_timeout_s: float = 30.0,
+    concurrency: int = 8,
+) -> dict[str, Any]:
+    """Inventory v1 below one local directory or S3 prefix (Z1, S1–S4). Raises ValueError for bad input."""
+    spec = plan_root(root, endpoint_url=endpoint_url, allow_http=allow_http, connection_ref=connection_ref)
+    limits = {
+        "max_calls": max_calls, "max_depth": max_depth, "deadline_s": deadline_s,
+        "call_timeout_s": call_timeout_s, "concurrency": concurrency,
+    }
+    validate_budget(**limits)
+    if spec.local is not None and not spec.local.exists():
+        return _unopenable_root(spec, limits)  # obstore cannot even build the store; a confirmed not-found
+    return await _unwrap(
+        scan_store(
+            spec.open(), "", root=spec.root, connection=spec.connection, local=spec.local,  # the store carries the root prefix
+            max_calls=max_calls, max_depth=max_depth, deadline_s=deadline_s, call_timeout_s=call_timeout_s, concurrency=concurrency,
+        )
+    )
