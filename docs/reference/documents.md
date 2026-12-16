@@ -21,7 +21,13 @@ The top-level fields are `version: 1`, `type: inventory`, `generated`, `root`, `
 | `empty` | `uncertain` | An empty listing cannot distinguish empty from non-existent. |
 | `unknown` | `denied`, `not-found`, `error`, or `incomplete` | Listing failed or was not completed; not reported as empty. |
 
-A marker confirmation can itself carry a failure status. An inventory is `incomplete` if needed listings fail, budget limits stop work, names or symlinks are skipped, or prefixes remain `unvisited`. A blocked marker or empty result alone does not make it incomplete.
+A marker confirmation can itself carry a failure status. An inventory is `incomplete` if needed listings fail, budget limits stop work, names or symlinks are skipped, or prefixes remain `unvisited`. A blocked marker or empty result alone does not make it incomplete. A child name that carries a signed query (presigned-URL or SAS parameters) is skipped like an unrepresentable name: it never appears as a path, partition key or evidence, its prefix is `incomplete`, and no hint below it is selectable.
+
+## Search
+
+`find` returns or writes a search object with `version: 1`, `type: search`, `root`, `status`, `reason`, `used`, `unvisited`, and `matches`. The status, reason and coverage fields are those of the one scan it ran; `matches` holds the unmodified candidates that passed both filters, in inventory order. It replaces no inventory: to inspect a match, save the scan with `--inventory-out`.
+
+A candidate matches a format when it is an individual Parquet file or Hive hint (`parquet`), or a Delta or Iceberg candidate including its weak marker (`delta`, `iceberg`). Without a format every candidate except `unknown`, `mixed` and `empty` matches. `--name` is a case-sensitive glob against the last path part; the root `.` is compared by the root name.
 
 ## Inspection finding
 

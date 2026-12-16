@@ -1,6 +1,6 @@
 # Python API reference
 
-The public exports are `scan`, `inspect`, `export_ossie`, and the CLI entry point `main` from `lake_discover`. The first three functions use plain dictionaries for inventories, findings, and model drafts; they do not write documents. `scan` and `inspect` are asynchronous; `export_ossie` is synchronous.
+The public exports are `scan`, `find`, `inspect`, `export_ossie`, and the CLI entry point `main` from `lake_discover`. The first four functions use plain dictionaries for inventories, search results, findings, and model drafts; they do not write documents. `scan`, `find` and `inspect` are asynchronous; `export_ossie` is synchronous.
 
 ```python
 import asyncio
@@ -29,6 +29,12 @@ async def scan(
     connection_ref: str | None = None,
     endpoint_url: str | None = None,
     allow_http: bool = False,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    region: str | None = None,
+    profile: str | None = None,
+    auth: str | None = None,
     max_calls: int = 1000,
     max_depth: int = 25,
     deadline_s: float = 120.0,
@@ -37,7 +43,33 @@ async def scan(
 ) -> dict
 ```
 
-Returns an inventory after listing one root. It does not read object contents.
+Returns an inventory after listing one root. It does not read object contents. For S3 roots, `access_key_id` with `secret_access_key` and an optional `session_token` is the direct credential mode; without them the two static environment keys are used. `profile` binds one AWS profile and its configured chain, `auth="aws-chain"` the SDK's default chain; both need the `aws` extra and raise `ImportError` without it. `region` selects the signing region. Invalid or mixed options raise `ValueError` before any store is opened; credentials are never part of the returned dictionary.
+
+## `find`
+
+```python
+async def find(
+    root: str, *,
+    name: str | None = None,
+    format: str | None = None,
+    connection_ref: str | None = None,
+    endpoint_url: str | None = None,
+    allow_http: bool = False,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    region: str | None = None,
+    profile: str | None = None,
+    auth: str | None = None,
+    max_calls: int = 1000,
+    max_depth: int = 25,
+    deadline_s: float = 120.0,
+    call_timeout_s: float = 30.0,
+    concurrency: int = 8,
+) -> dict
+```
+
+Returns a search object after exactly one scan: `name` is a case-sensitive glob for the last path part (for `.` the root name), `format` one of `"parquet"`, `"delta"`, `"iceberg"`. It reads no object contents and writes nothing; the same connection and limit keywords as `scan` apply. Invalid filters or options raise `ValueError` before any request.
 
 ## `inspect`
 
@@ -48,6 +80,12 @@ async def inspect(
     connection_ref: str | None = None,
     endpoint_url: str | None = None,
     allow_http: bool = False,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    region: str | None = None,
+    profile: str | None = None,
+    auth: str | None = None,
     max_calls: int = 1000,
     max_depth: int = 25,
     deadline_s: float = 120.0,

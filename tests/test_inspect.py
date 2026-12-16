@@ -299,7 +299,11 @@ def test_cli_writes_findings_in_both_formats_and_exit_codes(tmp_path, capsys, mo
     with pytest.raises(SystemExit) as code:
         lake_discover.main(["inspect", str(root), str(path), "--path", "finance/actual.parquet", "--name", "actual"])
     captured = capsys.readouterr()
-    assert code.value.code == 0 and yaml.safe_load(captured.out) == as_json
+
+    def without_times(finding):  # two runs: time values vary
+        return finding | {"generated": "", "used": finding["used"] | {"elapsed_s": 0}}
+
+    assert code.value.code == 0 and without_times(yaml.safe_load(captured.out)) == without_times(as_json)
     assert as_json["status"] == "verified" and as_json["fields"] == [EXPECTED_FIELD]
     with pytest.raises(SystemExit) as code:
         lake_discover.main(["inspect", str(root), str(path), "--path", "finance/opaque.parquet", "--name", "opaque"])

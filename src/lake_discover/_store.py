@@ -13,12 +13,22 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from obstore.exceptions import BaseError, NotFoundError, PermissionDeniedError
+from obstore.exceptions import (
+    BaseError,
+    NotFoundError,
+    PermissionDeniedError,
+    UnauthenticatedError,
+)
+
+if TYPE_CHECKING:
+    from obstore.store import S3Credential
+
+from lake_discover import _aws  # stdlib only: the SDK itself is imported on demand
 
 REF_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")  # public connection reference, never a secret
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")  # Ossie identifiers: model, dataset, column
@@ -26,7 +36,15 @@ BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 HTTP_STATUS = re.compile(r"status(?: code)?: (\d{3})")  # obstore puts S3 status codes only in the error text
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 ENCODED_SEPARATOR = re.compile(r"%(?:2f|5c)", re.I)  # never decoded here, so it cannot name a path
+# a signed query in a name (presigned URLs, SAS tokens): never shown or persisted, the prefix is incomplete instead
+SIGNED_NAME = re.compile(
+    r"^(?:X-Amz-|X-Goog-|AWSAccessKeyId=|GoogleAccessId=)"  # a signed-URL parameter as the whole name
+    r"|[?&](?:X-Amz-[A-Za-z-]+|X-Goog-[A-Za-z-]+|AWSAccessKeyId|GoogleAccessId|Signature|sig|Expires|Token|Credential"
+    r"|Key-Pair-Id|Policy|sv|se|sp|sr|st|sks|ske|spr)=",  # or one inside a query string
+    re.I,
+)
 CREDENTIAL_ENV = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+REGION = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")  # a region name such as eu-west-1: never a URL, a path or a secret
 # object_store reads these from the environment; AWS_ENDPOINT_URL_S3 even beats an explicit endpoint.
 ENDPOINT_ENV = ("AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_S3_EXPRESS")
 ENDPOINT_ENV_ALWAYS = ("AWS_ENDPOINT_URL_S3",)
@@ -46,14 +64,27 @@ class OperationFailed(Exception):
         self.status, self.http_status, self.message = status, http_status, message
 
 
+class StaticCredentials:
+    """obstore's credential hook for fixed keys: exactly this triple, nothing from the environment."""
+
+    def __init__(self, triple: tuple[str, str, str | None] | None):
+        self.triple = triple or ("", "", None)
+
+    def __call__(self) -> S3Credential:
+        key, secret, token = self.triple
+        return {"access_key_id": key, "secret_access_key": secret, "token": token, "expires_at": None}
+
+
 def safe_segment(name: str) -> bool:
-    """A name obstore can address and YAML/JSON can show: no separators, encoded separators, dots-only parts or control characters."""
+    """A name obstore can address and YAML/JSON can show: no separators, encoded separators, dots-only parts,
+    control characters or signed query parameters."""
     return (
         bool(name)
         and name not in (".", "..")
         and "/" not in name
         and not CONTROL.search(name)
         and not ENCODED_SEPARATOR.search(name)
+        and not SIGNED_NAME.search(name)
     )
 
 
@@ -120,7 +151,8 @@ class RootSpec:
     local: Path | None
     connection: dict[str, Any]
     bucket: str = ""  # S3 only
-    credentials: tuple[str, str, str | None] | None = None  # S3 only, from the environment, never serialized
+    credentials: Any = field(default=None, repr=False)  # S3 only: the store's credential hook, never serialized or shown
+    region: str | None = None  # S3 only, never serialized
 
     def open(self) -> Any:
         if self.store == "s3":
@@ -130,11 +162,11 @@ class RootSpec:
             kwargs: dict[str, Any] = {"endpoint_url": endpoint} if endpoint else {}
             if endpoint and endpoint.startswith("http://"):
                 kwargs["allow_http"] = True  # only reachable after our own loopback + --allow-http gate
-            key, secret, token = self.credentials or ("", "", None)
-            kwargs.update(access_key_id=key, secret_access_key=secret)  # a static provider: no instance-metadata or web-identity chain
-            if token:
-                kwargs["session_token"] = token
-            return S3Store(self.bucket, prefix=self.prefix, **kwargs)
+            if self.region:
+                kwargs["region"] = self.region
+            # static keys as keyword arguments are merged with AWS_SESSION_TOKEN from the environment by the
+            # store; the credential hook is the only seam that hands over exactly the approved credentials
+            return S3Store(self.bucket, prefix=self.prefix, credential_provider=self.credentials, **kwargs)
         from obstore.store import LocalStore
 
         return LocalStore(prefix=str(self.local))
@@ -167,7 +199,7 @@ def _s3_root(rest: str) -> tuple[str, str, str | None]:
         raise ValueError("S3 root must be s3://bucket[/prefix] with a valid bucket name")
     prefix = prefix.rstrip("/")
     if prefix and not all(safe_segment(s) for s in prefix.split("/")):
-        raise ValueError("S3 prefix must be relative path segments without dots-only parts or encoded separators")
+        raise ValueError("S3 prefix must be relative path segments without dots-only parts, encoded separators or signed query names")
     return "s3", f"s3://{bucket}/" + (prefix + "/" if prefix else ""), prefix + "/" if prefix else None
 
 
@@ -184,7 +216,7 @@ def parse_root(root: str) -> tuple[str, str, str | None]:
     if rest == "/":
         return "file", "/", None
     if not os.path.isabs(rest) or not all(safe_segment(s) for s in rest[1:].split("/")) or os.path.normpath(rest) != rest:
-        raise ValueError("a local root must be an absolute, canonical path without dots-only parts or encoded separators")
+        raise ValueError("a local root must be an absolute, canonical path without dots-only parts, encoded separators or signed query names")
     return "file", rest, None
 
 
@@ -200,7 +232,7 @@ def _local_root(absolute: str) -> Path:
             prefix = prefix.rsplit("/", 1)[0] or "/"  # every component before was proven not to be a link
             continue
         if not safe_segment(part):  # encoded separators and control characters, on the raw text
-            raise ValueError("a local root must not contain encoded separators or control characters")
+            raise ValueError("a local root must not contain encoded separators, control characters or signed query names")
         prefix = os.path.join(prefix, part)
         if os.path.islink(prefix):
             raise ValueError("a local root must not contain symbolic links; pass the real directory instead")
@@ -210,17 +242,96 @@ def _local_root(absolute: str) -> Path:
     return local
 
 
+def _static(access_key_id: str | None, secret_access_key: str | None, session_token: str | None) -> tuple[str, str, str | None]:
+    """v1 default or direct mode (A1): the direct triple when any of it is given, otherwise exactly the two
+    static environment keys with an optional token. AWS_PROFILE activates nothing here."""
+    values = {"access_key_id": access_key_id, "secret_access_key": secret_access_key, "session_token": session_token}
+    if any(value is not None for value in values.values()):
+        for name in ("access_key_id", "secret_access_key"):
+            if type(values[name]) is not str or not values[name]:
+                raise ValueError(
+                    f"direct credentials need a non-empty {name}: --access-key-id with exactly one of "
+                    "--secret-access-key, --secret-access-key-stdin"
+                )
+        if session_token is not None and (type(session_token) is not str or not session_token):
+            raise ValueError("--session-token must be a non-empty string")
+        return access_key_id, secret_access_key, session_token  # type: ignore[return-value]  # checked above
+    key, secret, token = (os.environ.get(var) or None for var in CREDENTIAL_ENV)
+    if key is None or secret is None:
+        missing = CREDENTIAL_ENV[0] if key is None else CREDENTIAL_ENV[1]
+        raise ValueError(
+            f"an S3 root needs {missing} in the environment; lake-discover has no other credential source"
+        )
+    return key, secret, token
+
+
+def s3_access(
+    *,
+    endpoint_url: str | None,
+    access_key_id: str | None,
+    secret_access_key: str | None,
+    session_token: str | None,
+    region: str | None,
+    profile: str | None,
+    auth: str | None,
+) -> tuple[Any, str | None, str | None]:
+    """The credential hook of the one chosen mode with the endpoint and region it contributes (A1, A2, A4).
+
+    Exactly one of: the direct triple, ``--profile NAME``, ``--auth aws-chain``; without any of them the
+    unchanged v1 default (the two static environment keys). Mixed or incomplete options are an error
+    before any store exists; the profile modes need the optional extra ``aws`` and raise ImportError.
+    ``--endpoint-url`` beats the profile's endpoint (S3 service before global) and ``--region`` beats
+    the profile's region; the rest is left to the store (AWS_REGION, then the SDK default).
+    """
+    for flag, value in (("--endpoint-url", endpoint_url), ("--region", region)):
+        if value == "":
+            raise ValueError(f"{flag} must not be empty: omit it to use the profile's value")  # never a silent fallback
+    modes = [
+        name
+        for name, given in (
+            ("direct credentials", (access_key_id, secret_access_key, session_token)),
+            ("--profile", (profile,)),
+            ("--auth", (auth,)),
+        )
+        if any(value is not None for value in given)
+    ]
+    if len(modes) > 1:
+        raise ValueError(f"choose exactly one credential mode, not {' and '.join(modes)}")
+    if modes != ["--profile"] and modes != ["--auth"]:  # no mode (v1 default) or the direct triple
+        return StaticCredentials(_static(access_key_id, secret_access_key, session_token)), endpoint_url, region
+    for name, value in (("--profile", profile), ("--auth", auth)):
+        if value is not None and (type(value) is not str or not value):
+            raise ValueError(f"{name} needs a non-empty name")
+    if auth is not None and auth != "aws-chain":
+        raise ValueError("--auth must be aws-chain")
+    hook, profile_endpoint, profile_region = _aws.resolve(profile, auth)  # the SDK itself is imported there, on demand
+    return hook, endpoint_url or profile_endpoint, region or profile_region
+
+
+def region_name(region: str | None) -> str | None:
+    if region is not None and (type(region) is not str or not REGION.fullmatch(region)):
+        raise ValueError("--region must be a region name such as eu-west-1")
+    return region
+
+
 def plan_root(
     root: str,
     *,
     endpoint_url: str | None,
     allow_http: bool,
     connection_ref: str | None,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    region: str | None = None,
+    profile: str | None = None,
+    auth: str | None = None,
 ) -> RootSpec:
     """Validate one root and its connection parameters at run time; nothing is opened (P2).
 
     A relative local root is taken against the working directory and may end with a slash; a
-    symbolic link anywhere on the way, also one followed by ``..``, is rejected.
+    symbolic link anywhere on the way, also one followed by ``..``, is rejected. Credential, profile
+    and region options are only allowed for S3 roots.
     """
     if connection_ref is not None and not REF_NAME.fullmatch(connection_ref):
         raise ValueError("connection reference must match [A-Za-z_][A-Za-z0-9_-]*; it is only recorded, never resolved")
@@ -233,6 +344,10 @@ def plan_root(
     else:
         store, label, prefix = _s3_root(rest)
     if store == "s3":
+        hook, endpoint_url, region = s3_access(
+            endpoint_url=endpoint_url, access_key_id=access_key_id, secret_access_key=secret_access_key,
+            session_token=session_token, region=region, profile=profile, auth=auth,
+        )
         endpoint = parse_endpoint(endpoint_url, allow_http) if endpoint_url is not None else None
         unset = list(ENDPOINT_ENV_ALWAYS) + (list(ENDPOINT_ENV) if endpoint is None else [])
         if set := [v for v in unset if v in os.environ]:
@@ -241,18 +356,18 @@ def plan_root(
                 "unset it and pass --endpoint-url instead"
             )
         bucket: str = label.split("/", 3)[2]
-        key, secret, token = (os.environ.get(var) or None for var in CREDENTIAL_ENV)
-        if key is None or secret is None:
-            missing = CREDENTIAL_ENV[0] if key is None else CREDENTIAL_ENV[1]
-            raise ValueError(
-                f"an S3 root needs {missing} in the environment; lake-discover has no other credential source"
-            )
-        credentials = (key, secret, token)
+        creds, region = hook, region_name(region)
     else:
         if endpoint_url is not None:
             raise ValueError("--endpoint-url is only allowed for S3 roots")
-        bucket, endpoint, credentials = "", None, None
-    return RootSpec(store, label, prefix, local, {"store": store, "ref": connection_ref, "endpoint": endpoint}, bucket, credentials)
+        if region is not None:
+            raise ValueError("--region is only allowed for S3 roots")
+        if any(value is not None for value in (access_key_id, secret_access_key, session_token)):
+            raise ValueError("credential options are only allowed for S3 roots")
+        if profile is not None or auth is not None:
+            raise ValueError("--profile and --auth are only allowed for S3 roots")
+        bucket, endpoint, creds, region = "", None, None, None
+    return RootSpec(store, label, prefix, local, {"store": store, "ref": connection_ref, "endpoint": endpoint}, bucket, creds, region)
 
 
 class Budget:
@@ -293,6 +408,9 @@ class Budget:
             raise OperationFailed("not-found", None, "not found") from e
         except PermissionError as e:
             raise OperationFailed("denied", None, "access denied") from e
+        except UnauthenticatedError as e:  # the credential hook failed or the server rejected the keys: nothing was sent
+            why = getattr(getattr(args[0], "credential_provider", None), "error", None)  # a class name, never the SDK text
+            raise OperationFailed("error", None, f"credentials could not be resolved ({why})" if why else "credentials were rejected") from e
         except BaseError as e:
             m = HTTP_STATUS.search(str(e))
             code = int(m.group(1)) if m else None

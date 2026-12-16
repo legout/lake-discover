@@ -1,0 +1,6 @@
+; Seatbelt profile for the test suite (tests/sandbox.sh): loopback only.
+; Every outbound connection is denied, DNS included; child processes inherit the restriction.
+(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))

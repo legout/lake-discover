@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from lake_discover._progress import emit
 from lake_discover._store import (
     LIMITS,
     NAME,
@@ -118,6 +119,13 @@ def withheld(name: str) -> str:
     return repr(name) if LISTING_NAME.fullmatch(name) else "<name withheld>"
 
 
+def shown(path: str) -> str:
+    """A listing-derived path for a reason: every segment outside the plain-name alphabet is withheld."""
+    if path in ("", "."):
+        return path
+    return "/".join(s if not s or LISTING_NAME.fullmatch(s) else "<name withheld>" for s in path.split("/"))
+
+
 def _logical(lt: Any) -> str | None:
     """Parquet notation with parameters from the decoder's logical type, or None."""
     if lt is None:
@@ -183,16 +191,16 @@ def _decoder() -> Callable[[bytes, list[str]], list[dict[str, Any]]]:
 
 async def _list(store: Any, prefix: str, rel: str, budget: Budget, local: Path | None, depth: int, max_depth: int) -> tuple[list[dict[str, Any]], list[str]]:
     if depth > max_depth:
-        raise _Halt("incomplete", f"depth budget {max_depth} reached at {rel or '.'}; the selection lies deeper")
+        raise _Halt("incomplete", f"depth budget {max_depth} reached at {shown(rel) or '.'}; the selection lies deeper")
     try:
         objs, dirs = await budget.run(lsd, store, prefix)
     except BudgetExhausted as e:
-        raise _Halt("incomplete", f"budget exhausted before {rel or '.'} could be listed: {e}") from e
+        raise _Halt("incomplete", f"budget exhausted before {shown(rel) or '.'} could be listed: {e}") from e
     except OperationFailed as e:
-        raise _Halt("incomplete", f"listing {rel or '.'} failed ({e.status}): {e.message}") from e
+        raise _Halt("incomplete", f"listing {shown(rel) or '.'} failed ({e.status}): {e.message}") from e
     objs, dirs, dropped = representable(objs, dirs, prefix, local)
     if dropped:
-        raise _Halt("incomplete", f"{dropped} child name(s) at {rel or '.'} are not safely representable or symlinks; the selection cannot be verified")
+        raise _Halt("incomplete", f"{dropped} child name(s) at {shown(rel) or '.'} are not safely representable or symlinks; the selection cannot be verified")
     return objs, dirs
 
 
@@ -207,18 +215,19 @@ async def _walk(store: Any, directories: list[str], budget: Budget, max_depth: i
     prefix, rel = "", ""
     for depth, segment in enumerate(directories):  # the ancestor at ``rel`` (the root first) holds ``segment``
         objs, dirs = await _list(store, prefix, rel, budget, local, depth, max_depth)
+        emit("way", step=depth + 1, total=len(directories) + 1, calls=budget.calls)
         kind, _, evidence, _, _, expand = classify([o["name"] for o in objs], dirs)
         if kind in TABLE_KINDS:
-            raise _Halt("blocked", f"marker found on the way at {rel or '.'}: {evidence[0]}")
+            raise _Halt("blocked", f"marker found on the way at {shown(rel) or '.'}: {evidence[0]}")
         if segment + "/" not in dirs:
-            raise _Halt("incomplete", f"source missing: {rel + segment}/ is no longer a directory below the root")
+            raise _Halt("incomplete", f"source missing: {shown(rel + segment)}/ is no longer a directory below the root")
         if not expand:
-            raise _Halt("blocked", f"layout conflict on the way at {rel or '.'}: it is now {kind}")
+            raise _Halt("blocked", f"layout conflict on the way at {shown(rel) or '.'}: it is now {kind}")
         prefix, rel = prefix + segment + "/", rel + segment + "/"
     objs, dirs = await _list(store, prefix, rel, budget, local, len(directories), max_depth)
     kind, _, evidence, _, _, _ = classify([o["name"] for o in objs], dirs)
     if kind in TABLE_KINDS:
-        raise _Halt("blocked", f"marker found at {rel or '.'}: {evidence[0]}")
+        raise _Halt("blocked", f"marker found at {shown(rel) or '.'}: {evidence[0]}")
     return rel, objs, dirs
 
 
@@ -243,6 +252,7 @@ async def _enumerate(store: Any, rel: str, root_depth: int, objs: list[dict[str,
 
     while pending:
         level, pending = sorted(pending, key=lambda t: t[1]), []
+        emit("enumerating", level=level[0][1] - root_depth, directories=len(level), calls=budget.calls)
         for item in await pooled(concurrency, level, branch):
             if isinstance(item, _Halt):
                 raise item
@@ -250,37 +260,38 @@ async def _enumerate(store: Any, rel: str, root_depth: int, objs: list[dict[str,
             here = depth - root_depth  # levels count from the selection root
             markers = [m for m in MARKER_DIRS if m in dirs]
             if markers:
-                raise _Halt("blocked", f"marker {markers[0]} found below the selection at {rel}")
+                raise _Halt("blocked", f"marker {markers[0]} found below the selection at {shown(rel)}")
             if objs and dirs:
-                raise _Halt("blocked", f"layout conflict at {rel}: files beside directories")
+                raise _Halt("blocked", f"layout conflict at {shown(rel)}: files beside directories")
             if objs:
                 if here == 0:
-                    raise _Halt("blocked", f"layout conflict at {rel}: the selection now holds files, not hive branches")
+                    raise _Halt("blocked", f"layout conflict at {shown(rel)}: the selection now holds files, not hive branches")
                 foreign = [o["name"] for o in objs if not o["name"].lower().endswith(".parquet")]
                 if foreign:
-                    raise _Halt("blocked", f"layout conflict at {rel}: non-Parquet file {withheld(foreign[0])} beside the data files")
+                    raise _Halt("blocked", f"layout conflict at {shown(rel)}: non-Parquet file {withheld(foreign[0])} beside the data files")
                 if leaf_level is None:
                     leaf_level = here
                 elif leaf_level != here:
-                    raise _Halt("blocked", f"layout conflict: leaves at depth {leaf_level} and at depth {here} ({rel})")
+                    raise _Halt("blocked", f"layout conflict: leaves at depth {leaf_level} and at depth {here} ({shown(rel)})")
                 leaves.append((rel, objs))
                 continue
             if not dirs:
-                raise _Halt("blocked", f"layout conflict at {rel}: empty branch")
+                raise _Halt("blocked", f"layout conflict at {shown(rel)}: empty branch")
             below = here + 1
             for d in dirs:
                 name = d[:-1]
                 if not HIVE_SEGMENT.fullmatch(name):
-                    raise _Halt("blocked", f"layout conflict at {rel}: directory {withheld(name)} is not key=value")
+                    raise _Halt("blocked", f"layout conflict at {shown(rel)}: directory {withheld(name)} is not key=value")
                 key = name.split("=")[0]
                 if keys.setdefault(below, key) != key:
-                    raise _Halt("blocked", f"layout conflict at level {below}: keys {keys[below]!r} and {key!r}")
+                    raise _Halt("blocked", f"layout conflict at level {below}: keys {withheld(keys[below])} and {withheld(key)}")
                 if key in (keys[i] for i in range(1, below)):
-                    raise _Halt("blocked", f"layout conflict: repeated key {key!r}")
+                    raise _Halt("blocked", f"layout conflict: repeated key {withheld(key)}")
             if depth >= max_depth:
-                raise _Halt("incomplete", f"depth budget {max_depth} reached at {rel}; branches below are not listed")
+                raise _Halt("incomplete", f"depth budget {max_depth} reached at {shown(rel)}; branches below are not listed")
             pending.extend((rel + d, depth + 1, None) for d in dirs)
     files = sorted(((rel + o["name"], o) for rel, objs in leaves for o in objs), key=lambda f: f[0])
+    emit("files", total=len(files), calls=budget.calls)  # enumeration is over: progress is files checked from here
     return files, [keys[i] for i in sorted(keys)]
 
 
@@ -297,33 +308,34 @@ def identity(obj: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
 
 async def _schema(store: Any, path: str, listed: dict[str, Any], keys: list[str], budget: Budget, max_footer_bytes: int, decoder: Callable[..., list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """I3: three ranges per file; every response must show the listed identity, the requested range and length."""
+    shown_path = shown(path)
 
     async def rng(start: int, end: int) -> bytes:
         try:
             data, meta, got = await budget.run(ranged, store, path, start, end, charge=end - start)
         except BudgetExhausted as e:
-            raise _Halt("incomplete", f"budget exhausted while reading {path}: {e}") from e
+            raise _Halt("incomplete", f"budget exhausted while reading {shown_path}: {e}") from e
         except OperationFailed as e:
-            raise _Halt("incomplete", f"range read on {path} failed ({e.status}): {e.message}") from e
+            raise _Halt("incomplete", f"range read on {shown_path} failed ({e.status}): {e.message}") from e
         if identity(meta) != identity(listed):
-            raise _Halt("incomplete", f"source changed while reading {path}: size, ETag, modification time or version differ from the listing")
+            raise _Halt("incomplete", f"source changed while reading {shown_path}: size, ETag, modification time or version differ from the listing")
         if got != (start, end) or len(data) != end - start:
-            raise _Halt("incomplete", f"wrong response range for {path}: requested [{start}, {end}) and received [{got[0]}, {got[1]}) with {len(data)} bytes")
+            raise _Halt("incomplete", f"wrong response range for {shown_path}: requested [{start}, {end}) and received [{got[0]}, {got[1]}) with {len(data)} bytes")
         return data
 
     size = listed["size"]
     if size < 12:
-        raise _Halt("blocked", f"format conflict: {path} is only {size} bytes, not a Parquet file")
+        raise _Halt("blocked", f"format conflict: {shown_path} is only {size} bytes, not a Parquet file")
     if await rng(0, 4) != MAGIC:
-        raise _Halt("blocked", f"format conflict: {path} does not start with PAR1")
+        raise _Halt("blocked", f"format conflict: {shown_path} does not start with PAR1")
     trailer = await rng(size - 8, size)
     if trailer[4:] != MAGIC:
-        raise _Halt("blocked", f"format conflict: {path} does not end with PAR1; not a Parquet file")
+        raise _Halt("blocked", f"format conflict: {shown_path} does not end with PAR1; not a Parquet file")
     (length,) = struct.unpack("<i", trailer[:4])
     if length <= 0 or length > size - 12:
-        raise _Halt("blocked", f"format conflict: {path} declares an impossible footer length {length}")
+        raise _Halt("blocked", f"format conflict: {shown_path} declares an impossible footer length {length}")
     if length > max_footer_bytes:
-        raise _Halt("incomplete", f"footer of {path} is {length} bytes, above max_footer_bytes {max_footer_bytes}")
+        raise _Halt("incomplete", f"footer of {shown_path} is {length} bytes, above max_footer_bytes {max_footer_bytes}")
     footer = await rng(size - 8 - length, size - 8)
     return decoder(footer + trailer, keys)
 
@@ -341,22 +353,24 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
             rel, objs, dirs = await _walk(store, path.split("/")[:-1], budget, max_depth, local)
             target = next((o for o in objs if o["name"] == path.rsplit("/", 1)[-1]), None)
             if target is None:
-                raise _Halt("incomplete", f"source missing: {path} is no longer listed in {rel or '.'}")
+                raise _Halt("incomplete", f"source missing: {shown(path)} is no longer listed in {shown(rel) or '.'}")
             files, keys = [(path, target)], []
+            emit("files", total=1, calls=budget.calls)
         else:
             segments = [] if path == "." else path[:-1].split("/")
             rel, objs, dirs = await _walk(store, segments, budget, max_depth, local)
             kind = classify([o["name"] for o in objs], dirs)[0]
             if kind != "hive":
-                raise _Halt("blocked", f"layout conflict at {rel or '.'}: the selection is now {kind}, not a hive layout")
+                raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: the selection is now {kind}, not a hive layout")
             files, keys = await _enumerate(store, rel, len(segments), objs, dirs, budget, concurrency, max_depth, local)
         fields: list[dict[str, Any]] | None = None
-        for file, obj in files:
+        for done, (file, obj) in enumerate(files, start=1):
             own = await _schema(store, file, obj, keys, budget, limits["max_footer_bytes"], decoder)
+            emit("checked", done=done, total=len(files), calls=budget.calls)
             if fields is None:
                 fields = own
             elif own != fields:
-                raise _Halt("blocked", f"schema conflict: {file} does not match the first file's columns")
+                raise _Halt("blocked", f"schema conflict: {shown(file)} does not match the first file's columns")
     except _Halt as h:
         finding.update(status=h.status, reason=h.reason, partition_keys=[], files=[], fields=[])
     else:
@@ -448,6 +462,12 @@ async def inspect(
     connection_ref: str | None = None,
     endpoint_url: str | None = None,
     allow_http: bool = False,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    region: str | None = None,
+    profile: str | None = None,
+    auth: str | None = None,
     max_calls: int = 1000,
     max_depth: int = 25,
     deadline_s: float = 120.0,
@@ -462,7 +482,11 @@ async def inspect(
         "call_timeout_s": call_timeout_s, "concurrency": concurrency, "max_footer_bytes": max_footer_bytes,
     }
     validate_budget(**limits)
-    spec = plan_root(root, endpoint_url=endpoint_url, allow_http=allow_http, connection_ref=connection_ref)
+    spec = plan_root(
+        root, endpoint_url=endpoint_url, allow_http=allow_http, connection_ref=connection_ref,
+        access_key_id=access_key_id, secret_access_key=secret_access_key, session_token=session_token, region=region,
+        profile=profile, auth=auth,
+    )
     validate_inventory(inventory)
     if inventory["root"] != spec.root or inventory["connection"] != spec.connection:
         raise ValueError("inventory root or connection does not match the given root and connection parameters")

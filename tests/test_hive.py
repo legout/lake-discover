@@ -128,6 +128,41 @@ def test_layout_conflicts_block_the_whole_selection_before_any_footer(tmp_path, 
     assert rec.ranges() == [] and finding["files"] == finding["fields"] == finding["partition_keys"] == []
 
 
+def test_marked_hive_directory_names_never_reach_persisted_reasons(tmp_path, monkeypatch, capsys):
+    """A directory name may pass key=value and still carry a signed-URL marker (one '=', no '/').
+
+    A signed query in a name is withheld by the scan itself: the prefix becomes incomplete and no unsafe
+    subset is selectable. A marker without a query (here: no '=' after it) is a plain name that must still
+    never be copied into a reason.
+    """
+    marker = "SECRET123?X-Amz-Signature"
+    cases = {  # layout under sales/ -> (status of inspect, text of its reason); None: not selectable at all
+        "empty branch": (("year=2025/month=01/a.parquet", f"year={marker}/"), "blocked", "empty branch"),
+        "inconsistent keys": (("year=2025/month=01/a.parquet", f"year=2026/{marker}=02/b.parquet"), "incomplete", "not safely representable"),
+        "repeated key": ((f"{marker}=2025/{marker}=01/a.parquet", f"{marker}=2026/{marker}=02/b.parquet"), None, None),
+    }
+    for label, (files, status, text) in cases.items():
+        root = sales_layout(tmp_path / label, *files)
+        inv = asyncio.run(scan(str(root)))
+        assert "SECRET123" not in json.dumps(inv) and "X-Amz-Signature" not in json.dumps(inv), label  # never a persisted path or partition key
+        if status is None:  # withheld by the scan: the hint is incomplete, hence not selectable
+            candidate = next(c for c in inv["candidates"] if c["path"] == "sales/")
+            assert candidate["status"] == "incomplete" and "not safely representable" in " ".join(candidate["evidence"]), label
+            with pytest.raises(ValueError):
+                asyncio.run(inspect(str(root), inv, path="sales/", name="sales"))
+            continue
+        finding, rec = asyncio.run(run(root, monkeypatch, inv, "sales/", name="sales"))
+        assert finding["status"] == status and text in finding["reason"], (label, finding["reason"])
+        assert rec.ranges() == [] and finding["files"] == finding["fields"] == finding["partition_keys"] == [], label  # every directory is checked before any footer
+        assert "SECRET123" not in finding["reason"] and "X-Amz-Signature" not in finding["reason"], (label, finding["reason"])
+        inv_file = tmp_path / label / "inventory.json"
+        inv_file.write_text(json.dumps(inv))
+        with pytest.raises(SystemExit) as code:
+            lake_discover.main(["inspect", str(root), str(inv_file), "--path", "sales/", "--name", "sales", "--format", "json"])
+        captured = capsys.readouterr()
+        assert code.value.code == 3 and "SECRET123" not in captured.out + captured.err and "X-Amz-Signature" not in captured.out + captured.err, label
+
+
 def test_a_selection_that_changed_after_the_scan_is_not_released(tmp_path, monkeypatch):
     root = sales_layout(tmp_path / "lake", "year=2025/month=01/a.parquet", "year=2026/month=02/b.parquet")
     inv = asyncio.run(scan(str(root)))

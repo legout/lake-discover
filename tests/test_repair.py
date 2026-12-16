@@ -153,7 +153,8 @@ def test_s3_roots_need_explicit_env_credentials_and_use_them_statically(tmp_path
 
     monkeypatch.setattr("obstore.store.S3Store", FakeS3)
     plan_root("s3://lake/p/", endpoint_url="http://127.0.0.1:9000", allow_http=True, connection_ref=None).open()
-    assert built == {"bucket": "lake", "prefix": "p/", "endpoint_url": "http://127.0.0.1:9000", "allow_http": True, "access_key_id": "lakedummy", "secret_access_key": "lakedummy123", "session_token": "tok"}
+    assert built == {"bucket": "lake", "prefix": "p/", "endpoint_url": "http://127.0.0.1:9000", "allow_http": True, "credential_provider": built["credential_provider"]}  # no static key words: the store would merge them with the environment
+    assert built["credential_provider"]() == {"access_key_id": "lakedummy", "secret_access_key": "lakedummy123", "token": "tok", "expires_at": None}
 
 
 # ---- 4. identity across reads: swap, append, disappearance, wrong response ------------------
@@ -630,15 +631,17 @@ def test_names_outside_the_alphabet_are_withheld_from_blocked_reasons(tmp_path, 
     write(root / "sales" / "year=2025" / signed_file, "1.00")  # the scan stops at the hive hint; inspect finds it
     write(root / "finance" / signed_file, "1.00")
     inv = asyncio.run(scan(str(root)))
-    assert any("SECRET123" in c["path"] for c in inv["candidates"])  # inventories hold real names by design
+    assert not any("SECRET123" in c["path"] for c in inv["candidates"])  # a signed query in a name is never persisted
+    finance = next(c for c in inv["candidates"] if c["path"] == "finance/")
+    assert finance["status"] == "incomplete" and "not safely representable" in " ".join(finance["evidence"])
     inv_file = tmp_path / "inventory.json"
     inv_file.write_text(json.dumps(inv))
-    for path, name in (("bad.parquet", "bad"), ("sales/", "sales")):
+    for path, name, status in (("bad.parquet", "bad", "blocked"), ("sales/", "sales", "incomplete")):  # a column name outside the alphabet; a signed file beside the data
         with pytest.raises(SystemExit) as code:
             lake_discover.main(["inspect", str(root), str(inv_file), "--path", path, "--name", name, "--format", "json"])
         captured = capsys.readouterr()
         assert code.value.code == 3
         finding = json.loads(captured.out)
-        assert finding["status"] == "blocked" and finding["files"] == finding["fields"] == []
+        assert finding["status"] == status and finding["files"] == finding["fields"] == []
         assert "SECRET123" not in captured.out + captured.err and "https://" not in captured.out
-        assert "not a valid field name" in finding["reason"] or "withheld" in finding["reason"]
+        assert "not a valid field name" in finding["reason"] or "not safely representable" in finding["reason"]

@@ -8,11 +8,13 @@ every file is an individually selectable candidate with a path relative to the r
 from __future__ import annotations
 
 import datetime as dt
+import fnmatch
 import math
 import re
 from pathlib import Path
 from typing import Any
 
+from lake_discover._progress import emit
 from lake_discover._store import (
     FLAGGED,
     LIMITS,
@@ -106,6 +108,7 @@ async def _confirm(store: Any, item: tuple[str, str, int, str, dict[str, Any]], 
     ``concurrency`` such confirmations runs at a time, admitted in path order after the level's listings.
     """
     prefix, rel, depth, marker, entry = item
+    incomplete = entry["status"] == "incomplete"  # the parent listing already dropped a child: no confirmation may overwrite that
     target = prefix + marker
     if depth + 1 > max_depth:
         entry["status"] = "incomplete"
@@ -124,7 +127,8 @@ async def _confirm(store: Any, item: tuple[str, str, int, str, dict[str, Any]], 
             entry["http_status"] = e.http_status
         entry["evidence"].append(f"{marker} could not be listed: {e.message}")
         return []
-    names = [o["name"] for o in representable(objs, dirs, target, local)[0]]
+    kept, _, dropped = representable(objs, dirs, target, local)
+    names = [o["name"] for o in kept]
     if entry["kind"] == "delta":
         commits = sorted(n for n in names if DELTA_COMMIT.fullmatch(n))
         if commits:
@@ -143,6 +147,10 @@ async def _confirm(store: Any, item: tuple[str, str, int, str, dict[str, Any]], 
             entry["evidence"].append(
                 f"{marker} without *.metadata.json, other entries: {len(names)}; the directory alone is no proof"
             )
+    if dropped or incomplete:  # a hidden child could be the missing commit or metadata file: never blocked/uncertain/candidate
+        entry["status"] = "incomplete"
+    if dropped:
+        entry["evidence"].append(f"{dropped} child name(s) in {marker} not safely representable or symlink(s) not followed; this prefix is incomplete")
     return []
 
 
@@ -219,6 +227,7 @@ async def scan_store(
     pending = [(prefix, 0)]
     while pending:
         level, pending = sorted(pending), []  # path order decides what a tight budget still reaches
+        emit("listing", level=level[0][1], prefixes=len(level), hits=len(entries), calls=budget.calls)
         listed = await pooled(
             limits["concurrency"], level,
             lambda item: _list_prefix(store, prefix, item[0], item[1], budget, limits["max_depth"], local),
@@ -229,6 +238,8 @@ async def scan_store(
             if entry is None:
                 unvisited.append(skipped[0])
                 continue
+            if entry["status"] in FLAGGED:
+                emit("warning", status=entry["status"], calls=budget.calls)
             entries.append(entry)
             entries.extend(files)
             unvisited.extend(skipped)
@@ -237,11 +248,16 @@ async def scan_store(
                 confirmations.append((p, entry["path"] if entry["path"] != "." else "", depth, marker, entry))
         # the level's confirmations come after its listings, admitted in path order: the last
         # affordable call goes to the same prefix whatever the response timings
+        if confirmations:
+            emit("confirming", markers=len(confirmations), calls=budget.calls)
         for skipped in await pooled(
             limits["concurrency"], confirmations,
             lambda item: _confirm(store, item, budget, limits["max_depth"], local),
         ):
             unvisited.extend(skipped)
+        for *_, entry in confirmations:
+            if entry["status"] in FLAGGED:
+                emit("warning", status=entry["status"], calls=budget.calls)
     entries.sort(key=lambda e: (e["path"] != ".", e["path"]))
     flagged: dict[str, int] = {}
     for e in entries:
@@ -420,14 +436,28 @@ async def scan(
     connection_ref: str | None = None,
     endpoint_url: str | None = None,
     allow_http: bool = False,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    region: str | None = None,
+    profile: str | None = None,
+    auth: str | None = None,
     max_calls: int = 1000,
     max_depth: int = 25,
     deadline_s: float = 120.0,
     call_timeout_s: float = 30.0,
     concurrency: int = 8,
 ) -> dict[str, Any]:
-    """Inventory v1 below one local directory or S3 prefix (Z1, S1–S4). Raises ValueError for bad input."""
-    spec = plan_root(root, endpoint_url=endpoint_url, allow_http=allow_http, connection_ref=connection_ref)
+    """Inventory v1 below one local directory or S3 prefix (Z1, S1–S4). Raises ValueError for bad input.
+
+    An S3 root takes the two static environment keys (A1) or direct credentials as keywords;
+    credentials are never written into the inventory.
+    """
+    spec = plan_root(
+        root, endpoint_url=endpoint_url, allow_http=allow_http, connection_ref=connection_ref,
+        access_key_id=access_key_id, secret_access_key=secret_access_key, session_token=session_token, region=region,
+        profile=profile, auth=auth,
+    )
     limits = {
         "max_calls": max_calls, "max_depth": max_depth, "deadline_s": deadline_s,
         "call_timeout_s": call_timeout_s, "concurrency": concurrency,
@@ -441,3 +471,71 @@ async def scan(
             max_calls=max_calls, max_depth=max_depth, deadline_s=deadline_s, call_timeout_s=call_timeout_s, concurrency=concurrency,
         )
     )
+
+
+FORMAT_KINDS = {"parquet": ("hive",), "delta": ("delta", "delta-marker"), "iceberg": ("iceberg", "iceberg-marker")}
+CONTAINERS = ("unknown", "mixed", "empty")  # pure containers: a match only through a name, never through a format
+
+
+def check_filters(name: str | None, format: str | None) -> None:
+    if format is not None and (type(format) is not str or format not in FORMAT_KINDS):
+        raise ValueError("--format must be parquet, delta or iceberg")
+    if name is not None and (type(name) is not str or not name):
+        raise ValueError("--name must be a non-empty glob")
+
+
+def project(inventory: dict[str, Any], *, name: str | None = None, format: str | None = None) -> dict[str, Any]:
+    """Pure projection of one inventory (F1): the candidates that pass both filters, in inventory order.
+
+    ``name`` is a case-sensitive glob for the last path part (for ``.`` the root name). ``format``
+    keeps individual Parquet files and unchecked Hive hints, or Delta or Iceberg with their weak
+    markers; without it every candidate except the pure containers matches. Nothing is listed again.
+    """
+    check_filters(name, format)
+    root_name = inventory["root"].rstrip("/").rsplit("/", 1)[-1]
+    matches = []
+    for c in inventory["candidates"]:
+        kind = c["kind"]
+        if format is not None and not (kind in FORMAT_KINDS[format] or (kind == "file" and format == "parquet" and c["format"] == "parquet")):
+            continue
+        if format is None and kind in CONTAINERS:
+            continue
+        if name is not None and not fnmatch.fnmatchcase(root_name if c["path"] == "." else c["path"].rstrip("/").rsplit("/", 1)[-1], name):
+            continue
+        matches.append(c)
+    return {
+        "version": 1, "type": "search", "root": inventory["root"], "status": inventory["status"], "reason": inventory["reason"],
+        "used": inventory["used"], "unvisited": inventory["unvisited"], "matches": matches,
+    }
+
+
+async def find(
+    root: str,
+    *,
+    name: str | None = None,
+    format: str | None = None,
+    connection_ref: str | None = None,
+    endpoint_url: str | None = None,
+    allow_http: bool = False,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    region: str | None = None,
+    profile: str | None = None,
+    auth: str | None = None,
+    max_calls: int = 1000,
+    max_depth: int = 25,
+    deadline_s: float = 120.0,
+    call_timeout_s: float = 30.0,
+    concurrency: int = 8,
+) -> dict[str, Any]:
+    """Search one scan by names and formats (F1–F3): exactly one listing pass with its budgets, marker
+    stops and coverage; no file contents. Returns the search object and writes nothing."""
+    check_filters(name, format)  # before any request
+    inventory = await scan(
+        root, connection_ref=connection_ref, endpoint_url=endpoint_url, allow_http=allow_http,
+        access_key_id=access_key_id, secret_access_key=secret_access_key, session_token=session_token, region=region,
+        profile=profile, auth=auth, max_calls=max_calls, max_depth=max_depth, deadline_s=deadline_s,
+        call_timeout_s=call_timeout_s, concurrency=concurrency,
+    )
+    return project(inventory, name=name, format=format)
