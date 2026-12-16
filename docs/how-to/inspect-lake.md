@@ -5,7 +5,7 @@ Use this guide to select a Parquet file or a Hive-style partitioned dataset from
 ## Scan and choose
 
 ```sh
-uv run --locked --extra parquet lake-discover scan /data/lake --format json --out inventory.json
+lake-discover scan /data/lake --format json --out inventory.json
 ```
 
 Open the inventory and choose the exact root-relative `path` of either a `file` candidate ending in `.parquet` or a `hive` hint. A file group is not itself selectable. A Hive hint can be inspected even if its status is `uncertain`.
@@ -17,10 +17,10 @@ An incomplete scan exits with code 3 but still writes an inventory. You can insp
 `find` runs exactly one scan and filters its candidates by a case-sensitive name glob and a dataset format. It reads no object contents, and the filter never lists anything twice. The default output is a table with a coverage line; `--inventory-out` saves the same unfiltered scan as an inventory for `inspect`:
 
 ```sh
-uv run --locked lake-discover find /data/lake --format parquet --name '*orders*' \
+lake-discover find /data/lake --format parquet --name '*orders*' \
   --inventory-out inventory.json
 
-uv run --locked --extra parquet lake-discover inspect /data/lake inventory.json \
+lake-discover inspect /data/lake inventory.json \
   --path sales/ --name orders --out orders.yaml
 ```
 
@@ -31,14 +31,14 @@ Exit code 0 means the scan was complete, even without a match; an incomplete sca
 For a file:
 
 ```sh
-uv run --locked --extra parquet lake-discover inspect /data/lake inventory.json \
+lake-discover inspect /data/lake inventory.json \
   --path finance/actual.parquet --name actual --out actual.yaml
 ```
 
 For a Hive hint, use the directory path as printed in the inventory, including its trailing slash (or `.` for the root):
 
 ```sh
-uv run --locked --extra parquet lake-discover inspect /data/lake inventory.json \
+lake-discover inspect /data/lake inventory.json \
   --path sales/ --name sales --out sales.yaml
 ```
 
@@ -47,7 +47,7 @@ Use a distinct logical name for each selection. A verified Hive finding includes
 ## Export verified findings
 
 ```sh
-uv run --locked lake-discover export ossie actual.yaml sales.yaml \
+lake-discover export ossie actual.yaml sales.yaml \
   --model finance --out finance.ossie.yaml
 ```
 

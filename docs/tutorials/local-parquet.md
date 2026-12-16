@@ -4,15 +4,13 @@ In this tutorial you will create a small Parquet file, discover it, inspect its 
 
 ## 1. Set up the project
 
-You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), Git, and a shell. The package is not published to a package index, so start from a checkout:
+In a shell with [uv](https://docs.astral.sh/uv/), install the CLI from PyPI with the Parquet extra (Python 3.12+):
 
 ```sh
-git clone https://github.com/legout/lake-discover.git
-cd lake-discover
-uv sync --locked --extra parquet
+uv tool install "lake-discover[parquet]==0.2.0"
 ```
 
-All following commands run from the checkout. The `parquet` extra supplies PyArrow for inspection.
+If you already installed all extras, skip this command. The sample generator below runs in a separate environment.
 
 ## 2. Create a sample lake
 
@@ -20,7 +18,7 @@ All following commands run from the checkout. The `parquet` extra supplies PyArr
 export WORK="$(cd "$(mktemp -d)" && pwd -P)"
 mkdir "$WORK/lake"
 
-uv run --locked --extra parquet python - <<'PY'
+uv run --no-project --with pyarrow python - <<'PY'
 import os
 from pathlib import Path
 
@@ -38,7 +36,7 @@ PY
 ## 3. Scan
 
 ```sh
-uv run --locked --extra parquet lake-discover scan "$WORK/lake" \
+lake-discover scan "$WORK/lake" \
   --format json --out "$WORK/inventory.json"
 ```
 
@@ -47,7 +45,7 @@ Open `$WORK/inventory.json`. Its status is `complete`, and its candidates includ
 ## 4. Inspect the selected file
 
 ```sh
-uv run --locked --extra parquet lake-discover inspect "$WORK/lake" "$WORK/inventory.json" \
+lake-discover inspect "$WORK/lake" "$WORK/inventory.json" \
   --path sales.parquet --name sales --out "$WORK/sales.yaml"
 ```
 
@@ -56,7 +54,7 @@ Open `$WORK/sales.yaml`. Its status is `verified`, its `files` list contains `sa
 ## 5. Export the model
 
 ```sh
-uv run --locked --extra parquet lake-discover export ossie "$WORK/sales.yaml" \
+lake-discover export ossie "$WORK/sales.yaml" \
   --model demo --out "$WORK/demo.ossie.yaml"
 ```
 
