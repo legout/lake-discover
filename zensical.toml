@@ -1,0 +1,25 @@
+[project]
+site_name = "lake-discover"
+site_description = "Read-only dataset discovery and Apache Ossie model drafts"
+site_url = "https://legout.github.io/lake-discover/"
+repo_url = "https://github.com/legout/lake-discover"
+repo_name = "legout/lake-discover"
+nav = [
+  { "Home" = "index.md" },
+  { "Tutorials" = [
+    { "Discover a local Parquet file" = "tutorials/local-parquet.md" },
+  ] },
+  { "How-to guides" = [
+    { "Inspect an existing lake" = "how-to/inspect-lake.md" },
+    { "Connect to S3-compatible storage" = "how-to/s3.md" },
+    { "Build and publish the docs" = "how-to/documentation.md" },
+  ] },
+  { "Reference" = [
+    { "Command line" = "reference/cli.md" },
+    { "Python API" = "reference/python.md" },
+    { "Documents and statuses" = "reference/documents.md" },
+  ] },
+  { "Explanation" = [
+    { "Discovery and bindings" = "explanation/discovery.md" },
+  ] },
+]
