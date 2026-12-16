@@ -2,7 +2,7 @@
 
 A read-only Python CLI and library for finding dataset boundaries in local directories and S3-compatible object storage, checking selected Parquet sources by footer metadata, and drafting an Apache Ossie model. Names, markers, and schemas are observed, not interpreted.
 
-Version 1 implements `scan` or `find` → `inspect` → `export ossie`. `find` lists a root once and filters the candidates by name and dataset format in a pure projection; the same pass can save the unfiltered inventory for inspection. It has been exercised locally and against synthetic loopback MinIO; AWS, Azure, and GCS have not been assessed. The package is not published to a package index.
+The v1 inventory workflow implements `scan` or `find` → `inspect` → `export ossie`. `find` lists a root once and filters the candidates by name and dataset format in a pure projection; the same pass can save the unfiltered inventory for inspection. It has been exercised locally and against synthetic loopback MinIO; AWS, Azure, and GCS have not been assessed.
 
 ## Get started
 
