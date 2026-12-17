@@ -2,7 +2,13 @@
 
 A read-only Python CLI and library for finding dataset boundaries in local directories and S3-compatible object storage, checking selected Parquet sources by footer metadata, and drafting an Apache Ossie model. Names, markers, and schemas are observed, not interpreted.
 
-The v1 inventory workflow implements `scan` or `find` → `inspect` → `export ossie`. `find` lists a root once and filters the candidates by name and dataset format in a pure projection; the same pass can save the unfiltered inventory for inspection. It has been exercised locally and against synthetic loopback MinIO; AWS, Azure, and GCS have not been assessed.
+Use `scan` or `find --inventory-out` to save a version 1 inventory. Pass it to `inspect`, then use `export ossie` on verified findings. `find` filters by name and dataset format without a second scan. It has been exercised locally and against synthetic loopback MinIO; AWS, Azure, and GCS have not been assessed.
+
+## What is supported?
+
+Version 0.2.0 scans **local directories and S3-compatible storage**. It inspects **Parquet files and Hive-partitioned Parquet**. Delta Lake is detected by name and layout only in the release, while this repository can bind the current Delta state with `--as delta` (**unreleased**, `parquet` extra, a documented subset, verified against an independent reader on synthetic tables only), and an Iceberg snapshot that a confirmed metadata file names with `--as iceberg --metadata-path` (**unreleased**, no extra needed, a documented subset, likewise verified against an independent reader on synthetic tables only); DuckLake tables of an explicitly given local catalog with `find --format ducklake --catalog FILE` and `inspect --as ducklake --catalog FILE --schema S --table T` (**unreleased**, `ducklake` extra: the catalog is read read-only without the DuckLake extension, a documented subset, verified against synthetic catalogs written with the specification's own SQL only); the release detects Apache Iceberg by name and layout only. Azure Blob and ADLS Gen2 through Blob (`az://`, `azure` extra) exist in this repository but are **unreleased** and tested only against a synthetic endpoint; Microsoft Fabric OneLake (`onelake://`, Files area) is likewise unreleased; Google Cloud Storage (`gs://`, `gcs` extra) is unreleased too, with synthetic tests only.
+
+[Compare storage backends, table formats and export support](docs/reference/support.md)
 
 ## Install from PyPI
 
@@ -24,7 +30,7 @@ Replace the example bucket and profile with your own. The name filter limits res
 
 ## Progress
 
-`scan`, `find` and `inspect` are silent unless you pass `--progress`: then phases, warnings and a final summary with counters go to stderr, never to stdout. In a terminal the optional `rich` extra draws one live line; in a pipe, or without the extra, you get plain lines without control characters. Progress shows counts only: no paths, URLs, keys or exceptions, no additional storage calls, and unchanged documents and exit codes.
+With `--progress`, `scan`, `find` and `inspect` report progress separately from results: phases, warnings and a final summary with counters go to stderr, never to stdout. In a terminal the optional `rich` extra draws one live line; in a pipe, or without the extra, you get plain lines without control characters. Progress shows counts only: no paths, URLs, keys or exceptions, no additional storage calls, and unchanged documents and exit codes.
 
 ## S3 credentials
 

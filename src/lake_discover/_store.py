@@ -28,10 +28,15 @@ from obstore.exceptions import (
 if TYPE_CHECKING:
     from obstore.store import S3Credential
 
-from lake_discover import _aws  # stdlib only: the SDK itself is imported on demand
+from lake_discover import (  # stdlib only: the SDKs themselves are imported on demand
+    _aws,
+    _azure,
+    _gcp,
+)
 
 REF_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")  # public connection reference, never a secret
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")  # Ossie identifiers: model, dataset, column
+PLAIN_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.=@+-]{0,127}$")  # a plain listing or log name; anything else is withheld from reasons
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 HTTP_STATUS = re.compile(r"status(?: code)?: (\d{3})")  # obstore puts S3 status codes only in the error text
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -48,8 +53,28 @@ REGION = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")  # a region name such as eu-wes
 # object_store reads these from the environment; AWS_ENDPOINT_URL_S3 even beats an explicit endpoint.
 ENDPOINT_ENV = ("AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_S3_EXPRESS")
 ENDPOINT_ENV_ALWAYS = ("AWS_ENDPOINT_URL_S3",)
+ACCOUNT = re.compile(r"^[a-z0-9]{3,24}$")  # Azure storage account name: public, never a secret
+GUID = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")  # Fabric workspace and item ids as typed (any ASCII hex case), never display names
+CANONICAL_GUID = re.compile(GUID.pattern.replace("A-Fa-f", "a-f"))  # the stored and documented form
+GCS_BUCKET = re.compile(r"^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$")  # Google bucket name: 3-63, lowercase letters, digits, dots, dashes, underscores
+# object_store reads these for Google: each could redirect the endpoint or replace the chosen credential. The ones
+# google-auth itself documents for ADC (GOOGLE_APPLICATION_CREDENTIALS) are the credential's own business and stay allowed.
+GOOGLE_ENV = (
+    "GOOGLE_BASE_URL", "GOOGLE_BEARER_TOKEN", "GOOGLE_SKIP_SIGNATURE", "GOOGLE_SERVICE_ACCOUNT", "GOOGLE_SERVICE_ACCOUNT_PATH",
+    "GOOGLE_SERVICE_ACCOUNT_KEY", "GOOGLE_BUCKET", "GOOGLE_BUCKET_NAME",
+)
+CONTAINER = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62}$")  # Azure container name: 3-63, no double or edge hyphens
+# object_store reads these for Azure: any of them could redirect the endpoint, replace the chosen credential
+# or switch to anonymous access (AZURE_SKIP_SIGNATURE), so a run that sees one is refused before any request.
+AZURE_ENV = (
+    "AZURE_STORAGE_ENDPOINT", "AZURE_ENDPOINT", "AZURE_STORAGE_USE_EMULATOR", "AZURE_SKIP_SIGNATURE",
+    "AZURE_STORAGE_ACCESS_KEY", "AZURE_STORAGE_ACCOUNT_KEY", "AZURE_STORAGE_MASTER_KEY", "AZURE_STORAGE_SAS_KEY",
+    "AZURE_STORAGE_SAS_TOKEN", "AZURE_STORAGE_TOKEN", "AZURE_FABRIC_SESSION_TOKEN", "AZURE_FABRIC_CLUSTER_IDENTIFIER",
+    "AZURE_FABRIC_TOKEN_SERVICE_URL", "AZURE_FABRIC_WORKLOAD_HOST", "AZURE_USE_AZURE_CLI",
+)
 FLAGGED = ("incomplete", "denied", "not-found", "error")
 LIMITS = ("max_calls", "max_depth", "deadline_s", "call_timeout_s", "concurrency")
+DEFAULT_MAX_METADATA_BYTES = 64 * 1024 * 1024  # the cumulative metadata budget of one inspection or catalog search
 
 
 class BudgetExhausted(Exception):
@@ -145,14 +170,15 @@ def parse_endpoint(url: str, allow_http: bool) -> str:
 class RootSpec:
     """A validated root: what the caller asked for, before anything is opened."""
 
-    store: str  # file | s3
+    store: str  # file | s3 | az | onelake | gs
     root: str  # canonical root string for artifacts
     prefix: str | None  # store prefix with trailing slash, None for a bucket root
     local: Path | None
     connection: dict[str, Any]
-    bucket: str = ""  # S3 only
+    bucket: str = ""  # S3 or Google bucket, Azure container or OneLake workspace id
     credentials: Any = field(default=None, repr=False)  # S3 only: the store's credential hook, never serialized or shown
     region: str | None = None  # S3 only, never serialized
+    account: str = ""  # Azure only: public, part of the canonical root
 
     def open(self) -> Any:
         if self.store == "s3":
@@ -167,6 +193,23 @@ class RootSpec:
             # static keys as keyword arguments are merged with AWS_SESSION_TOKEN from the environment by the
             # store; the credential hook is the only seam that hands over exactly the approved credentials
             return S3Store(self.bucket, prefix=self.prefix, credential_provider=self.credentials, **kwargs)
+        if self.store == "az":
+            from obstore.store import AzureStore
+
+            # no endpoint, no allow_http: the bearer token goes only to https://ACCOUNT.blob.core.windows.net
+            return AzureStore(self.bucket, prefix=self.prefix, account_name=self.account, credential_provider=self.credentials)
+        if self.store == "onelake":
+            from obstore.store import AzureStore
+
+            # the workspace is the container, ``ITEM/Files/PREFIX`` the store prefix; the Fabric origin is pinned by the
+            # library (https://onelake.blob.fabric.microsoft.com), with no endpoint option and no allow_http
+            config: Any = {"account_name": "onelake", "use_fabric_endpoint": True}
+            return AzureStore(self.bucket, prefix=self.prefix, config=config, credential_provider=self.credentials)
+        if self.store == "gs":
+            from obstore.store import GCSStore
+
+            # no base_url: the bearer token goes only to the library's Google origin (https://storage.googleapis.com)
+            return GCSStore(self.bucket, prefix=self.prefix, credential_provider=self.credentials)
         from obstore.store import LocalStore
 
         return LocalStore(prefix=str(self.local))
@@ -175,7 +218,7 @@ class RootSpec:
 def _split_root(root: str) -> tuple[str, str]:
     """(scheme, rest): ``file`` roots are reduced to a bare path; other schemes and URL decorations are rejected."""
     scheme, sep, rest = root.partition("://")
-    if scheme in ("s3", "s3a") and sep:
+    if scheme in ("s3", "s3a", "az", "onelake", "gs") and sep:
         return scheme, rest
     if scheme == "file" and sep:
         try:
@@ -187,7 +230,7 @@ def _split_root(root: str) -> tuple[str, str]:
             raise ValueError("file:// roots must be local paths without user info, query or fragment")
         return "file", path
     if sep:
-        raise ValueError("root must be a local directory, file:///… or s3://bucket[/prefix]")
+        raise ValueError("root must be a local directory, file:///… , s3://bucket[/prefix], az://container[/prefix], onelake://workspace-id/item-id/Files[/prefix] or gs://bucket[/prefix]")
     return "file", root
 
 
@@ -203,6 +246,65 @@ def _s3_root(rest: str) -> tuple[str, str, str | None]:
     return "s3", f"s3://{bucket}/" + (prefix + "/" if prefix else ""), prefix + "/" if prefix else None
 
 
+def _az_prefix(prefix: str) -> str:
+    prefix = prefix.rstrip("/")
+    if prefix and not all(safe_segment(s) for s in prefix.split("/")):
+        raise ValueError("Azure prefix must be relative path segments without dots-only parts, encoded separators or signed query names")
+    return prefix + "/" if prefix else ""
+
+
+def _az_root(rest: str, account: str) -> tuple[str, str, str | None]:
+    """Runtime form ``az://container[/prefix]`` with its account: (store, canonical ``az://account/container/prefix/``, prefix)."""
+    if "?" in rest or "#" in rest or "@" in rest:
+        raise ValueError("Azure roots must not contain user info, query or fragment")
+    if type(account) is not str or not ACCOUNT.fullmatch(account):
+        raise ValueError("--account must be an Azure storage account name: 3-24 lowercase letters and digits")
+    container, _, prefix = rest.partition("/")
+    if not CONTAINER.fullmatch(container):
+        raise ValueError("Azure root must be az://container[/prefix] with a valid container name")
+    prefix = _az_prefix(prefix)
+    return "az", f"az://{account}/{container}/{prefix}", prefix or None
+
+
+def _gs_root(rest: str) -> tuple[str, str, str | None]:
+    """``gs://bucket[/prefix]`` (runtime and document form alike) -> (store, canonical ``gs://bucket/prefix/``, store prefix)."""
+    if "?" in rest or "#" in rest or "@" in rest:
+        raise ValueError("Google roots must not contain user info, query or fragment")
+    bucket, _, prefix = rest.partition("/")
+    if not GCS_BUCKET.fullmatch(bucket) or ".." in bucket:
+        raise ValueError("Google root must be gs://bucket[/prefix] with a valid bucket name")
+    prefix = _az_prefix(prefix)
+    return "gs", f"gs://{bucket}/{prefix}", prefix or None
+
+
+def _onelake_root(rest: str, *, canonical: bool = False) -> tuple[str, str, str | None]:
+    """``onelake://workspace-id/item-id/Files[/prefix]`` (ids, never display names) -> (store, canonical root, store prefix ``item/Files/prefix/``).
+
+    At run time both ids may be given in any ASCII hex case and are stored lowercase; ``Files`` and the prefix keep their
+    case. Saved documents (``canonical=True``) must already hold the lowercase form.
+    """
+    if "?" in rest or "#" in rest or "@" in rest:
+        raise ValueError("OneLake roots must not contain user info, query or fragment")
+    workspace, _, tail = rest.partition("/")
+    item, _, tail = tail.partition("/")
+    area, _, prefix = tail.partition("/")
+    if not (CANONICAL_GUID if canonical else GUID).fullmatch(workspace) or not (CANONICAL_GUID if canonical else GUID).fullmatch(item):
+        raise ValueError("OneLake root must be onelake://workspace-id/item-id/Files[/prefix] with workspace and item GUIDs, not display names")
+    workspace, item = workspace.lower(), item.lower()
+    if area != "Files":
+        raise ValueError("OneLake root must name the Files area: onelake://workspace-id/item-id/Files[/prefix]")
+    prefix = _az_prefix(prefix)
+    return "onelake", f"onelake://{workspace}/{item}/Files/{prefix}", f"{item}/Files/{prefix}"
+
+
+def _az_document_root(rest: str) -> tuple[str, str, str | None]:
+    """Canonical document form ``az://account/container/prefix/``."""
+    account, _, tail = rest.partition("/")
+    if not ACCOUNT.fullmatch(account) or not tail:
+        raise ValueError("Azure root must be az://account/container[/prefix]")
+    return _az_root(tail, account)
+
+
 def parse_root(root: str) -> tuple[str, str, str | None]:
     """Lexical, strict and without filesystem access, for saved documents: (store, canonical label, S3 prefix).
 
@@ -211,6 +313,12 @@ def parse_root(root: str) -> tuple[str, str, str | None]:
     links is a runtime question answered by ``plan_root``.
     """
     scheme, rest = _split_root(root)
+    if scheme == "az":
+        return _az_document_root(rest)
+    if scheme == "onelake":
+        return _onelake_root(rest, canonical=True)
+    if scheme == "gs":
+        return _gs_root(rest)
     if scheme != "file":
         return _s3_root(rest)
     if rest == "/":
@@ -220,10 +328,12 @@ def parse_root(root: str) -> tuple[str, str, str | None]:
     return "file", rest, None
 
 
-def _local_root(absolute: str) -> Path:
-    """The runtime local root: every component of the path as given is checked for symbolic links
-    left to right, before any normalization, so ``link/../sales`` cannot hide a link; redundant and
-    trailing separators are accepted. The stored root is the lexically canonical path."""
+def _local_root(absolute: str, *, what: str = "root") -> Path:
+    """The runtime local root (or, with ``what="catalog"``, a local catalog file): every component of the
+    path as given is checked for symbolic links left to right, before any normalization, so ``link/../sales``
+    cannot hide a link; redundant and trailing separators are accepted. The stored path is the lexically
+    canonical one."""
+    thing = "directory" if what == "root" else "file"
     prefix = "/"
     for part in absolute.split("/"):
         if part in ("", "."):
@@ -232,13 +342,13 @@ def _local_root(absolute: str) -> Path:
             prefix = prefix.rsplit("/", 1)[0] or "/"  # every component before was proven not to be a link
             continue
         if not safe_segment(part):  # encoded separators and control characters, on the raw text
-            raise ValueError("a local root must not contain encoded separators, control characters or signed query names")
+            raise ValueError(f"a local {what} must not contain encoded separators, control characters or signed query names")
         prefix = os.path.join(prefix, part)
         if os.path.islink(prefix):
-            raise ValueError("a local root must not contain symbolic links; pass the real directory instead")
+            raise ValueError(f"a local {what} must not contain symbolic links; pass the real {thing} instead")
     local = Path(os.path.normpath(absolute))
     if local.resolve() != local:
-        raise ValueError("a local root must not contain symbolic links; pass the real directory instead")
+        raise ValueError(f"a local {what} must not contain symbolic links; pass the real {thing} instead")
     return local
 
 
@@ -326,12 +436,14 @@ def plan_root(
     region: str | None = None,
     profile: str | None = None,
     auth: str | None = None,
+    account: str | None = None,
 ) -> RootSpec:
     """Validate one root and its connection parameters at run time; nothing is opened (P2).
 
     A relative local root is taken against the working directory and may end with a slash; a
     symbolic link anywhere on the way, also one followed by ``..``, is rejected. Credential, profile
-    and region options are only allowed for S3 roots.
+    and region options are only allowed for S3 roots; ``account`` and ``auth="azure-default"`` only for
+    ``az://`` roots, which take no other credential and never fall back to S3 or the environment.
     """
     if connection_ref is not None and not REF_NAME.fullmatch(connection_ref):
         raise ValueError("connection reference must match [A-Za-z_][A-Za-z0-9_-]*; it is only recorded, never resolved")
@@ -341,9 +453,44 @@ def plan_root(
         prefix, store = None, "file"
         local = _local_root(rest if os.path.isabs(rest) else os.path.join(os.getcwd(), rest))
         label = str(local)
+    elif scheme == "gs":
+        store, label, prefix = _gs_root(rest)
+    elif scheme == "onelake":
+        store, label, prefix = _onelake_root(rest)
+    elif scheme == "az":
+        if account is None:
+            raise ValueError("an az:// root needs --account NAME")
+        store, label, prefix = _az_root(rest, account)
     else:
         store, label, prefix = _s3_root(rest)
-    if store == "s3":
+    if account is not None and store != "az":
+        raise ValueError("--account is only allowed for az:// roots")
+    if store in ("az", "onelake"):
+        scheme_name, origin = ("az://", "https://ACCOUNT.blob.core.windows.net") if store == "az" else ("onelake://", "https://onelake.blob.fabric.microsoft.com")
+        if auth != "azure-default":
+            raise ValueError(f"an {scheme_name} root needs --auth azure-default")
+        if any(value is not None for value in (access_key_id, secret_access_key, session_token, profile, region)):
+            raise ValueError(f"an {scheme_name} root takes only {'--account and ' if store == 'az' else ''}--auth azure-default")
+        if endpoint_url is not None or allow_http:  # the bearer token is bound to the provider's own Blob origin
+            raise ValueError(f"an {scheme_name} root has no endpoint override: the token goes only to {origin}")
+        if present := [v for v in AZURE_ENV if v in os.environ]:
+            raise ValueError(f"environment variable {present[0]} would change the Azure endpoint or credential; unset it")
+        creds = _azure.resolve(auth)  # the SDK is imported there: a missing extra raises ImportError before any request
+        endpoint = None
+        bucket, region = label.split("/", 4)[3 if store == "az" else 2], None
+    elif store == "gs":
+        if auth != "gcp-adc":
+            raise ValueError("a gs:// root needs --auth gcp-adc")
+        if any(value is not None for value in (access_key_id, secret_access_key, session_token, profile, region)):
+            raise ValueError("a gs:// root takes only --auth gcp-adc")
+        if endpoint_url is not None or allow_http:  # the bearer token is bound to the Google origin
+            raise ValueError("a gs:// root has no endpoint override: the token goes only to https://storage.googleapis.com")
+        if present := [v for v in GOOGLE_ENV if v in os.environ]:
+            raise ValueError(f"environment variable {present[0]} would change the Google endpoint or credential; unset it")
+        creds = _gcp.resolve(auth)  # the SDK is imported there: a missing extra raises ImportError before any request
+        endpoint = None
+        bucket, region = label.split("/", 3)[2], None
+    elif store == "s3":
         hook, endpoint_url, region = s3_access(
             endpoint_url=endpoint_url, access_key_id=access_key_id, secret_access_key=secret_access_key,
             session_token=session_token, region=region, profile=profile, auth=auth,
@@ -355,7 +502,7 @@ def plan_root(
                 f"environment variable {set[0]} would override the S3 endpoint; "
                 "unset it and pass --endpoint-url instead"
             )
-        bucket: str = label.split("/", 3)[2]
+        bucket = label.split("/", 3)[2]
         creds, region = hook, region_name(region)
     else:
         if endpoint_url is not None:
@@ -367,7 +514,7 @@ def plan_root(
         if profile is not None or auth is not None:
             raise ValueError("--profile and --auth are only allowed for S3 roots")
         bucket, endpoint, creds, region = "", None, None, None
-    return RootSpec(store, label, prefix, local, {"store": store, "ref": connection_ref, "endpoint": endpoint}, bucket, creds, region)
+    return RootSpec(store, label, prefix, local, {"store": store, "ref": connection_ref, "endpoint": endpoint}, bucket, creds, region, account or "")
 
 
 class Budget:

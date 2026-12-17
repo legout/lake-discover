@@ -12,10 +12,12 @@ import fnmatch
 import math
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from lake_discover import _ducklake
 from lake_discover._progress import emit
 from lake_discover._store import (
+    DEFAULT_MAX_METADATA_BYTES,
     FLAGGED,
     LIMITS,
     REF_NAME,
@@ -35,6 +37,7 @@ from lake_discover.documents import exact_keys, expect, string_list
 
 PAGE_SIZE = 1000  # S3 server page; one delimiter call costs ceil(children / PAGE_SIZE) HTTP requests
 MARKER_DIRS = {"_delta_log/": "delta", "metadata/": "iceberg"}
+SIDECARS = frozenset({"_metadata", "_common_metadata", "_file_metadata"})
 DELTA_COMMIT = re.compile(r"^[0-9]{20}\.json$")  # legacy 10-digit commit names are a known limit
 ICEBERG_META = re.compile(r"\.metadata\.json$")
 HIVE_SEGMENT = re.compile(r"^[^/=]+=[^/=]+$")  # exactly one '=' and two non-empty parts
@@ -70,6 +73,12 @@ def classify(objs: list[str], dirs: list[str]) -> tuple[str, str, list[str], str
         return "iceberg", "candidate", [f"*.metadata.json at this level: {len(direct)}"], None, [], False
     if folder:
         return "iceberg", "candidate", ["marker directory metadata/"], "metadata/", [], False
+    sidecars = sorted(n for n in objs if n in SIDECARS)
+    data = [n for n in objs if n not in SIDECARS]
+    if sidecars and dirs and not data:
+        kind, status, evidence, marker, keys, expand = classify([], dirs)
+        if kind == "hive":
+            return kind, status, evidence + [f"sidecars: {', '.join(sidecars)}"], marker, keys, expand
     names = [d[:-1] for d in dirs]
     if dirs and not objs:
         if all(HIVE_SEGMENT.fullmatch(n) for n in names):
@@ -182,6 +191,9 @@ async def _list_prefix(
     if keys:
         entry["partition_keys"] = keys
     entry["evidence"] = evidence
+    sidecars = sorted(o["name"] for o in objs if o["name"] in SIDECARS)
+    if sidecars and not any(e.startswith("sidecars: ") for e in evidence):
+        evidence.append(f"sidecars: {', '.join(sidecars)}")
     if children >= PAGE_SIZE:
         evidence.append(f"children: {children}; at least {math.ceil(children / PAGE_SIZE)} HTTP requests inside this one call")
     if dropped:
@@ -321,14 +333,14 @@ def check_connection(doc: dict[str, Any], where: str) -> dict[str, Any]:
     """Connection block of an artifact: store, an optional public reference, a bare S3 origin or none."""
     exact_keys(doc, CONNECTION_KEYS, (), where)
     store = expect(doc, "store", str)
-    if store not in ("file", "s3"):
-        raise ValueError(f"{where}: store must be file or s3")
+    if store not in ("file", "s3", "az", "onelake", "gs"):
+        raise ValueError(f"{where}: store must be file, s3, az, onelake or gs")
     if expect(doc, "ref", str, none=True) is not None and not REF_NAME.fullmatch(doc["ref"]):
         raise ValueError(f"{where}: invalid reference name")
     endpoint = expect(doc, "endpoint", str, none=True)
-    if store == "file":
+    if store in ("file", "az", "onelake", "gs"):
         if endpoint is not None:
-            raise ValueError(f"{where}: a file connection has no endpoint")
+            raise ValueError(f"{where}: a {store} connection has no endpoint")
     elif endpoint is not None:
         try:
             bare = parse_endpoint(endpoint, allow_http=True) == endpoint
@@ -348,7 +360,7 @@ def check_root(root: str, store: str) -> None:
     try:
         kind, label, _ = parse_root(root)
     except ValueError:
-        raise ValueError("root is not a canonical local directory or s3://bucket/prefix/") from None
+        raise ValueError("root is not a canonical local directory, s3://bucket/prefix/ az://account/container/prefix/, onelake://workspace-id/item-id/Files/prefix/ or gs://bucket/prefix/") from None
     if kind != store or label != root:
         raise ValueError("root is not the canonical form for its connection store")
 
@@ -413,19 +425,23 @@ def _candidate(c: dict[str, Any]) -> None:
         raise ValueError("http_status must be a 3-digit code")
 
 
-def select_candidate(inventory: dict[str, Any], path: str) -> dict[str, Any]:
+def select_candidate(inventory: dict[str, Any], path: str | None, as_format: str | None = None) -> dict[str, Any]:
     """The one explicit selection (I1): a Parquet file candidate or a hive hint."""
     matches = [c for c in inventory["candidates"] if c["path"] == path] if isinstance(path, str) else []
-    if len(matches) != 1 or not safe_path(path, directory=matches[0]["kind"] != "file"):
+    if len(matches) != 1 or not safe_path(cast(str, path), directory=matches[0]["kind"] != "file"):
         raise ValueError("selection path must name exactly one inventory candidate by its relative path")
     c = matches[0]
     allowed = (
-        c["kind"] == "file" and c["format"] == "parquet" and c["status"] == "candidate"
-    ) or (c["kind"] == "hive" and c["status"] in ("candidate", "uncertain"))
+        as_format is None and ((c["kind"] == "file" and c.get("format") == "parquet" and c["status"] == "candidate")
+        or (c["kind"] == "hive" and c["status"] in ("candidate", "uncertain")))
+    ) or (as_format == "parquet-group" and c["kind"] == "file-group" and c["status"] == "candidate") or (
+        as_format == "pydala" and c["kind"] in ("hive", "file-group") and c["status"] in ("candidate", "uncertain")
+    ) or (as_format == "delta" and c["kind"] in ("delta", "delta-marker") and c["status"] in ("candidate", "blocked")) or (
+        as_format == "iceberg" and c["kind"] in ("iceberg", "iceberg-marker") and c["status"] in ("candidate", "uncertain")
+    )
     if not allowed:
         raise ValueError(
-            "only a Parquet file candidate or a hive hint (candidate|uncertain) can be inspected; "
-            "groups, other kinds and entries below a stop cannot"
+            "selection is not eligible for the requested inspection mode; groups require explicit parquet-group or pydala"
         )
     return c
 
@@ -442,6 +458,7 @@ async def scan(
     region: str | None = None,
     profile: str | None = None,
     auth: str | None = None,
+    account: str | None = None,
     max_calls: int = 1000,
     max_depth: int = 25,
     deadline_s: float = 120.0,
@@ -456,7 +473,7 @@ async def scan(
     spec = plan_root(
         root, endpoint_url=endpoint_url, allow_http=allow_http, connection_ref=connection_ref,
         access_key_id=access_key_id, secret_access_key=secret_access_key, session_token=session_token, region=region,
-        profile=profile, auth=auth,
+        profile=profile, auth=auth, account=account,
     )
     limits = {
         "max_calls": max_calls, "max_depth": max_depth, "deadline_s": deadline_s,
@@ -473,13 +490,13 @@ async def scan(
     )
 
 
-FORMAT_KINDS = {"parquet": ("hive",), "delta": ("delta", "delta-marker"), "iceberg": ("iceberg", "iceberg-marker")}
+FORMAT_KINDS = {"parquet": ("hive",), "delta": ("delta", "delta-marker"), "iceberg": ("iceberg", "iceberg-marker"), "ducklake": ()}  # no scan yields a DuckLake candidate: its tables come from a catalog
 CONTAINERS = ("unknown", "mixed", "empty")  # pure containers: a match only through a name, never through a format
 
 
 def check_filters(name: str | None, format: str | None) -> None:
     if format is not None and (type(format) is not str or format not in FORMAT_KINDS):
-        raise ValueError("--format must be parquet, delta or iceberg")
+        raise ValueError("--format must be parquet, delta, iceberg or ducklake")
     if name is not None and (type(name) is not str or not name):
         raise ValueError("--name must be a non-empty glob")
 
@@ -494,9 +511,18 @@ def project(inventory: dict[str, Any], *, name: str | None = None, format: str |
     check_filters(name, format)
     root_name = inventory["root"].rstrip("/").rsplit("/", 1)[-1]
     matches = []
-    for c in inventory["candidates"]:
+    candidates = inventory["candidates"]
+    direct_files: dict[str, list[dict[str, Any]]] = {}
+    if format == "parquet":
+        for entry in candidates:
+            if entry["kind"] == "file":
+                parent, sep, _ = entry["path"].rpartition("/")
+                direct_files.setdefault(parent + "/" if sep else ".", []).append(entry)
+    for c in candidates:
         kind = c["kind"]
-        if format is not None and not (kind in FORMAT_KINDS[format] or (kind == "file" and format == "parquet" and c["format"] == "parquet")):
+        direct = direct_files.get(c["path"], []) if kind == "file-group" and format == "parquet" else []
+        pure_group = c["status"] == "candidate" and len(direct) >= 2 and len(direct) == c.get("children") and all(f["format"] == "parquet" for f in direct)
+        if format is not None and not (kind in FORMAT_KINDS[format] or (kind == "file" and format == "parquet" and c["format"] == "parquet") or pure_group):
             continue
         if format is None and kind in CONTAINERS:
             continue
@@ -523,19 +549,38 @@ async def find(
     region: str | None = None,
     profile: str | None = None,
     auth: str | None = None,
+    account: str | None = None,
     max_calls: int = 1000,
     max_depth: int = 25,
     deadline_s: float = 120.0,
     call_timeout_s: float = 30.0,
     concurrency: int = 8,
+    catalog: str | None = None,
+    max_metadata_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Search one scan by names and formats (F1–F3): exactly one listing pass with its budgets, marker
-    stops and coverage; no file contents. Returns the search object and writes nothing."""
+    stops and coverage; no file contents. Returns the search object and writes nothing.
+
+    ``format="ducklake"`` with ``catalog`` (a local DuckDB file) searches the tables of that catalog's
+    newest snapshot instead (T4): nothing below the root is listed; ``name`` is a glob for the table
+    name and the matches carry ``schema`` and ``table``. The catalog must fit ``max_metadata_bytes``
+    (default 64 MiB) before it is opened read-only; the root must be local."""
     check_filters(name, format)  # before any request
+    if format == "ducklake" or catalog is not None:
+        if format != "ducklake" or catalog is None:
+            raise ValueError("--format ducklake and --catalog FILE need each other: a DuckLake search reads the catalog instead of scanning the root")
+        return await _ducklake.search(
+            root, catalog, name=name, max_metadata_bytes=DEFAULT_MAX_METADATA_BYTES if max_metadata_bytes is None else max_metadata_bytes,
+            max_calls=max_calls, max_depth=max_depth, deadline_s=deadline_s, call_timeout_s=call_timeout_s, concurrency=concurrency,
+            endpoint_url=endpoint_url, allow_http=allow_http, access_key_id=access_key_id, secret_access_key=secret_access_key,
+            session_token=session_token, region=region, profile=profile, auth=auth, account=account, connection_ref=connection_ref,
+        )
+    if max_metadata_bytes is not None:
+        raise ValueError("max_metadata_bytes is only allowed for a DuckLake search")
     inventory = await scan(
         root, connection_ref=connection_ref, endpoint_url=endpoint_url, allow_http=allow_http,
         access_key_id=access_key_id, secret_access_key=secret_access_key, session_token=session_token, region=region,
-        profile=profile, auth=auth, max_calls=max_calls, max_depth=max_depth, deadline_s=deadline_s,
+        profile=profile, auth=auth, account=account, max_calls=max_calls, max_depth=max_depth, deadline_s=deadline_s,
         call_timeout_s=call_timeout_s, concurrency=concurrency,
     )
     return project(inventory, name=name, format=format)

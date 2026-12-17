@@ -16,8 +16,12 @@ from typing import Any, NoReturn
 from lake_discover import documents
 from lake_discover._progress import Progress, reporting
 from lake_discover._store import plan_root, validate_budget
-from lake_discover.inspection import DEFAULT_MAX_FOOTER_BYTES, inspect
-from lake_discover.inventory import check_filters, project, scan
+from lake_discover.inspection import (
+    DEFAULT_MAX_FOOTER_BYTES,
+    DEFAULT_MAX_METADATA_BYTES,
+    inspect,
+)
+from lake_discover.inventory import check_filters, find, project, scan
 from lake_discover.ossie import export_ossie
 
 BUDGET_ARGS = (
@@ -49,15 +53,16 @@ def _budget_arguments(p: argparse.ArgumentParser) -> None:
 
 def _connection_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--connection-ref", help="public name of the connection to record; never a secret or a resolver")
-    p.add_argument("--endpoint-url", help="S3-compatible endpoint as a bare origin")
-    p.add_argument("--allow-http", action="store_true", help="allow a plain http:// loopback endpoint (local test servers)")
+    p.add_argument("--endpoint-url", help="S3 roots only: S3-compatible endpoint as a bare origin (never for az://, onelake:// or gs://)")
+    p.add_argument("--allow-http", action="store_true", help="S3 roots only: allow a plain http:// loopback endpoint (local test servers)")
     p.add_argument("--region", metavar="NAME", help="AWS region such as eu-west-1; before AWS_REGION/AWS_DEFAULT_REGION and the SDK default")
     p.add_argument("--access-key-id", metavar="ID", help="S3 access key id: the direct mode (visible in process lists and shell history)")
     p.add_argument("--secret-access-key", metavar="SECRET", help="S3 secret access key; visible in process lists and shell history: prefer the environment or --secret-access-key-stdin")
     p.add_argument("--secret-access-key-stdin", action="store_true", help="read the secret access key from stdin: one non-empty line, only its line ending is dropped")
     p.add_argument("--session-token", metavar="TOKEN", help="optional S3 session token for the direct mode (visible in process lists and shell history)")
     p.add_argument("--profile", metavar="NAME", help="use exactly this AWS profile and its configured chain (optional extra aws); never the default profile or the machine identity")
-    p.add_argument("--auth", choices=["aws-chain"], help="use the AWS SDK's default chain: environment, AWS_PROFILE, web identity, container, instance metadata (optional extra aws; may start processes and contact networks)")
+    p.add_argument("--auth", choices=["aws-chain", "azure-default", "gcp-adc"], help="aws-chain: the AWS SDK's default chain for S3 (optional extra aws); azure-default: Azure's DefaultAzureCredential for an az:// or onelake:// root (optional extra azure); gcp-adc: Google's application default credentials for a gs:// root (optional extra gcs); each may start processes and contact networks")
+    p.add_argument("--account", metavar="NAME", help="Azure storage account of an az:// root (Blob, or ADLS Gen2 through its Blob access); public, recorded in the root")
 
 
 def _connection(args: argparse.Namespace) -> dict[str, Any]:
@@ -74,7 +79,7 @@ def _connection(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "connection_ref": args.connection_ref, "endpoint_url": args.endpoint_url, "allow_http": args.allow_http,
         "region": args.region, "access_key_id": args.access_key_id, "secret_access_key": secret, "session_token": args.session_token,
-        "profile": args.profile, "auth": args.auth,
+        "profile": args.profile, "auth": args.auth, "account": args.account,
     }
 
 
@@ -108,8 +113,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="lake-discover",
         description="Read-only dataset discovery in object storage and local files: scan one root by names, "
-        "find candidates in one scan, inspect selected Parquet files or Hive datasets by footer metadata, "
-        "export Ossie model drafts offline.",
+        "find candidates in one scan or in a local DuckLake catalog, inspect selected Parquet files, Hive "
+        "datasets, Delta, Iceberg or DuckLake tables by their metadata, export Ossie model drafts offline.",
         epilog="Direct credential arguments (--access-key-id, --secret-access-key, --session-token) can be seen in "
         "process lists and shell history. Prefer the environment or --secret-access-key-stdin. "
         "lake-discover never stores credentials.",
@@ -118,17 +123,23 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version="%(prog)s " + version("lake-discover"))
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("scan", help="list one root and write an inventory; no object contents are read")
-    p.add_argument("root", help="local directory, file:///path/ or s3://bucket[/prefix]")
+    p.add_argument("root", help="local directory, file:///path/, s3://bucket[/prefix], az://container[/prefix] with --account, onelake://workspace-GUID/item-GUID/Files[/prefix] (GUIDs in any hex case), or gs://bucket[/prefix]")
     _output_arguments(p)
     _connection_arguments(p)
     _budget_arguments(p)
     p = commands.add_parser(
-        "inspect", help="re-list one inventory selection and read only its Parquet footer ranges"
+        "inspect", help="re-list one inventory selection and read only its Parquet footer ranges, or read a table's metadata"
     )
     p.add_argument("root", help="the same root the inventory was scanned from")
-    p.add_argument("inventory", help="local inventory v1 document (YAML or JSON)")
-    p.add_argument("--path", required=True, help="exact candidate path from the inventory")
+    p.add_argument("inventory", nargs="?", help="local inventory v1 document (YAML or JSON); omitted for --as ducklake")
+    p.add_argument("--path", metavar="PATH", help="exact candidate path from the inventory; required unless --as ducklake")
     p.add_argument("--name", required=True, help="logical dataset name for the finding")
+    p.add_argument("--as", dest="as_format", choices=("parquet-group", "pydala", "delta", "iceberg", "ducklake"), help="explicitly inspect a flat Parquet group, a PyDala layout, a Delta table (its log only), an Iceberg table (its metadata only) or a DuckLake table (its local catalog, read-only); never data files")
+    p.add_argument("--max-metadata-bytes", type=int, default=DEFAULT_MAX_METADATA_BYTES, help="metadata byte budget for v2 findings (for ducklake: the largest catalog file, including its write-ahead log, that is opened")
+    p.add_argument("--metadata-path", metavar="PATH", help="Iceberg only, required with --as iceberg: the current metadata file confirmed by the caller, relative to the table root (for example metadata/00002-<uuid>.metadata.json); no newest or largest name is ever chosen by itself")
+    p.add_argument("--catalog", metavar="FILE", help="DuckLake only, required with --as ducklake: a local DuckDB catalog file, opened read-only by the ducklake extra; its data paths are resolved below the root")
+    p.add_argument("--schema", metavar="NAME", help="DuckLake only: the schema of the one table to bind")
+    p.add_argument("--table", metavar="NAME", help="DuckLake only: the table to bind")
     _output_arguments(p)
     _connection_arguments(p)
     _budget_arguments(p)
@@ -137,9 +148,11 @@ def _parser() -> argparse.ArgumentParser:
         help="largest declared footer length read per file",
     )
     p = commands.add_parser("find", help="list one root once and filter its candidates by name and format; no object contents are read")
-    p.add_argument("root", help="local directory, file:///path/ or s3://bucket[/prefix]")
+    p.add_argument("root", help="local directory, file:///path/, s3://bucket[/prefix], az://container[/prefix] with --account, onelake://workspace-GUID/item-GUID/Files[/prefix] (GUIDs in any hex case), or gs://bucket[/prefix]")
     p.add_argument("--name", metavar="GLOB", help="case-sensitive glob for the last path part; for . the root name")
-    p.add_argument("--format", choices=("parquet", "delta", "iceberg"), help="dataset format to keep: a search filter, not the output format")
+    p.add_argument("--format", choices=("parquet", "delta", "iceberg", "ducklake"), help="dataset format to keep: a search filter, not the output format; ducklake searches a local catalog instead of scanning")
+    p.add_argument("--catalog", metavar="FILE", help="DuckLake only, required with --format ducklake: a local DuckDB catalog file; the root is not listed and the matches carry schema and table")
+    p.add_argument("--max-metadata-bytes", type=int, help="DuckLake only: largest catalog file, including its write-ahead log, that is opened (default 67108864)")
     p.add_argument("--output", choices=("json", "yaml"), help="the search object as a document; default: a table with a coverage line")
     p.add_argument("--inventory-out", metavar="FILE", help="also save the complete unfiltered scan as a JSON inventory: no second scan")
     p.add_argument("--out", default="-", help="new local output file (default: stdout); never overwritten")
@@ -174,10 +187,19 @@ def _inspect(args: argparse.Namespace) -> int:
     spec = plan_root(args.root, **connection)
     limits = _limits(args, "max_footer_bytes")
     validate_budget(**limits)
+    if args.max_metadata_bytes < 1:
+        raise ValueError("max_metadata_bytes must be an integer >= 1")
     documents.check_target(args.out, spec.local)
-    inventory = documents.load_document(args.inventory)
+    if args.as_format == "ducklake":
+        if args.inventory is not None or args.path is not None:
+            raise ValueError("a DuckLake table is chosen by --catalog, --schema and --table: INVENTORY and --path are not allowed")
+        inventory = None
+    else:
+        if args.inventory is None or args.path is None:
+            raise ValueError("inspect needs INVENTORY and --path, unless --as ducklake selects a table by --catalog, --schema and --table")
+        inventory = documents.load_document(args.inventory)
     with _report(args, "inspect", spec.store) as report:
-        finding = asyncio.run(inspect(args.root, inventory, path=args.path, name=args.name, **connection, **limits))
+        finding = asyncio.run(inspect(args.root, inventory, path=args.path, name=args.name, as_format=args.as_format, metadata_path=args.metadata_path, max_metadata_bytes=args.max_metadata_bytes, catalog=args.catalog, schema=args.schema, table=args.table, **connection, **limits))
     documents.write_output(
         args.out, documents.dump_json(finding) if args.format == "json" else documents.dump_yaml(finding), source=spec.local
     )
@@ -207,20 +229,27 @@ def _coverage(doc: dict[str, Any]) -> str:
 
 
 def _table(search: dict[str, Any]) -> str:
-    """path, kind and status of every match, then one coverage line; nothing but safe inventory fields."""
-    rows = [(c["path"], c["kind"], c["status"]) for c in search["matches"]]
+    """path, kind and status of every match (and schema.table for a DuckLake search), then one coverage
+    line; nothing but safe inventory fields."""
+    ducklake = any("schema" in c for c in search["matches"])
+    rows = [(c["path"], c["kind"], c["status"], ".".join(p if isinstance(p, str) else "<withheld>" for p in (c.get("schema"), c.get("table"))) if ducklake else str(c.get("table"))) for c in search["matches"]]  # a withheld name is never printed
     width = len("path")
     for row in rows:
         width = max(width, len(row[0]))
-    lines = [f"{'path':<{width}}  {'kind':<13} status"]
-    for path, kind, status in rows:
-        lines.append(f"{path:<{width}}  {kind:<13} {status}")
-    coverage = f"{len(rows)} match(es); scan {search['status']}" + (f": {search['reason']}" if search["reason"] else "")
+    lines = [f"{'path':<{width}}  {'kind':<13} status" + ("  table" if ducklake else "")]
+    for path, kind, status, table in rows:
+        lines.append(f"{path:<{width}}  {kind:<13} {status}" + (f"  {table}" if ducklake else ""))
+    coverage = f"{len(rows)} match(es); {'catalog' if ducklake else 'scan'} {search['status']}" + (f": {search['reason']}" if search["reason"] else "")
     return "\n".join(lines) + f"\n\n{coverage}; {search['used']['calls']} calls; {len(search['unvisited'])} unvisited prefix(es)\n"
 
 
 def _find(args: argparse.Namespace) -> int:
     check_filters(args.name, args.format)  # both filters before any work: an empty name or format never lists anything
+    ducklake = args.format == "ducklake" and args.catalog is not None
+    if (args.format == "ducklake") != (args.catalog is not None):
+        raise ValueError("--format ducklake and --catalog FILE need each other")
+    if not ducklake and args.max_metadata_bytes is not None:
+        raise ValueError("--max-metadata-bytes is only allowed for a DuckLake search")
     connection = _connection(args)
     spec = plan_root(args.root, **connection)
     limits = _limits(args)
@@ -228,13 +257,18 @@ def _find(args: argparse.Namespace) -> int:
     documents.check_target(args.out, spec.local)  # both targets before any work; each file is written completely on its own
     inventory_out = args.inventory_out
     if inventory_out is not None:
+        if ducklake:
+            raise ValueError("--inventory-out is not available for a DuckLake search: there is no scan to save")
         if inventory_out == "-" or (args.out != "-" and os.path.realpath(inventory_out) == os.path.realpath(args.out)):
             raise ValueError("--inventory-out must be a new file other than --out")
         documents.check_target(inventory_out, spec.local)
     with _report(args, "find", spec.store) as report:
-        inventory = asyncio.run(scan(args.root, **connection, **limits))  # the one listing pass
-    search = project(inventory, name=args.name, format=args.format)
-    if inventory_out is not None:
+        if ducklake:
+            search, inventory = asyncio.run(find(args.root, name=args.name, format="ducklake", catalog=args.catalog, max_metadata_bytes=args.max_metadata_bytes, **connection, **limits)), None  # the catalog, read-only
+        else:
+            inventory = asyncio.run(scan(args.root, **connection, **limits))  # the one listing pass
+            search = project(inventory, name=args.name, format=args.format)
+    if inventory is not None and inventory_out is not None:
         documents.write_output(inventory_out, documents.dump_json(inventory), source=spec.local)
     output = args.output
     documents.write_output(

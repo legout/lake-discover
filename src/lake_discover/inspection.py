@@ -3,6 +3,8 @@
 The way from the root is listed again under the scan rules before anything is read; a
 marker or a changed layout blocks. Per selected file exactly three ranges are read
 (magic, trailer, declared footer); the optional decoder only ever sees those bytes.
+A Delta table (v2) comes from its log alone, an Iceberg table from the metadata file the
+caller confirmed, and a DuckLake table from a local catalog that is read read-only.
 """
 
 from __future__ import annotations
@@ -13,12 +15,16 @@ import re
 import struct
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from lake_discover import _delta, _ducklake, _iceberg
 from lake_discover._progress import emit
 from lake_discover._store import (
+    DEFAULT_MAX_METADATA_BYTES,
+    GUID,
     LIMITS,
     NAME,
+    PLAIN_NAME,
     Budget,
     BudgetExhausted,
     OperationFailed,
@@ -31,10 +37,11 @@ from lake_discover._store import (
     safe_path,
     validate_budget,
 )
-from lake_discover.documents import exact_keys, expect, string_list
+from lake_discover.documents import _pairs, exact_keys, expect, string_list
 from lake_discover.inventory import (
     HIVE_SEGMENT,
     MARKER_DIRS,
+    SIDECARS,
     TABLE_KINDS,
     _unwrap,
     check_connection,
@@ -46,6 +53,8 @@ from lake_discover.inventory import (
 
 MAGIC = b"PAR1"
 DEFAULT_MAX_FOOTER_BYTES = 16777216
+TABLES = ("delta", "iceberg", "ducklake")  # the table kinds: their files come from metadata, never from a footer
+TABLE_TYPES = {"delta": _delta, "iceberg": _iceberg, "ducklake": _ducklake}  # where a table kind maps its column types
 FINDING_KEYS = (
     "version", "type", "generated", "root", "connection", "path", "kind", "name",
     "status", "reason", "budget", "used", "partition_keys", "files", "fields",
@@ -56,7 +65,7 @@ PLAIN = {"BOOLEAN": "Boolean", "INT32": "Integer", "INT64": "Integer", "FLOAT": 
 ANNOTATED = {"STRING": "String", "DECIMAL": "Decimal", "INTEGER": "Integer", "DATE": "Date", "TIME": "Time"}
 LOGICAL = re.compile(r"^([A-Z0-9_]+)(?:\((.*)\))?$")
 PHYSICAL = re.compile(r"^(?:INT32|INT64|INT96|BOOLEAN|FLOAT|DOUBLE|BYTE_ARRAY)$|^FIXED_LEN_BYTE_ARRAY\([1-9][0-9]{0,9}\)$")
-LISTING_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.=@+-]{0,127}$")  # a plain name; anything else is withheld from reasons
+LISTING_NAME = PLAIN_NAME  # a plain name; anything else is withheld from reasons
 
 
 class _Halt(Exception):
@@ -189,6 +198,24 @@ def _decoder() -> Callable[[bytes, list[str]], list[dict[str, Any]]]:
     return read
 
 
+def _checkpoint_decoder() -> Callable[[bytes], dict[str, list[dict[str, Any]]]]:
+    """The classic checkpoint decoder: PyArrow on an isolated in-memory buffer, each column as its rows."""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError:
+        raise ImportError(
+            'Delta checkpoints are Parquet and need the optional extra: uv sync --extra parquet '
+            '(or pip install "lake-discover[parquet]")'
+        ) from None
+
+    def read(buffer: bytes) -> dict[str, list[dict[str, Any]]]:
+        table = pq.ParquetFile(pa.BufferReader(buffer)).read()
+        return {name: [row for row in table.column(name).to_pylist() if row is not None] for name in table.column_names}
+
+    return read
+
+
 async def _list(store: Any, prefix: str, rel: str, budget: Budget, local: Path | None, depth: int, max_depth: int) -> tuple[list[dict[str, Any]], list[str]]:
     if depth > max_depth:
         raise _Halt("incomplete", f"depth budget {max_depth} reached at {shown(rel) or '.'}; the selection lies deeper")
@@ -204,16 +231,15 @@ async def _list(store: Any, prefix: str, rel: str, budget: Budget, local: Path |
     return objs, dirs
 
 
-async def _walk(store: Any, directories: list[str], budget: Budget, max_depth: int, local: Path | None) -> tuple[str, list[dict[str, Any]], list[str]]:
-    """List the root and every directory on the way; the way must still be allowed under S1/S2.
+async def _way(store: Any, directories: list[str], budget: Budget, max_depth: int, local: Path | None) -> tuple[str, str]:
+    """List the root and every ancestor on the way under S1/S2; returns (store prefix, root-relative path) of the last one.
 
     ``directories`` are the directory segments from the root down to (and including) the
     directory that holds the selection. Any table evidence on the way — a marker directory, two
     markers, a direct ``*.metadata.json`` — blocks, whether or not a confirmation would be needed.
-    Returns the listing of the last directory.
     """
     prefix, rel = "", ""
-    for depth, segment in enumerate(directories):  # the ancestor at ``rel`` (the root first) holds ``segment``
+    for depth, segment in enumerate(directories):  # the ancestor at ``rel`` (the root first) holds ``segment"
         objs, dirs = await _list(store, prefix, rel, budget, local, depth, max_depth)
         emit("way", step=depth + 1, total=len(directories) + 1, calls=budget.calls)
         kind, _, evidence, _, _, expand = classify([o["name"] for o in objs], dirs)
@@ -224,14 +250,30 @@ async def _walk(store: Any, directories: list[str], budget: Budget, max_depth: i
         if not expand:
             raise _Halt("blocked", f"layout conflict on the way at {shown(rel) or '.'}: it is now {kind}")
         prefix, rel = prefix + segment + "/", rel + segment + "/"
+    return prefix, rel
+
+
+async def _walk(store: Any, directories: list[str], budget: Budget, max_depth: int, local: Path | None, *, marker: str | None = None) -> tuple[str, list[dict[str, Any]], list[str]]:
+    """The way (see ``_way``) and then the selection directory itself; returns its listing.
+
+    "marker`` is the one table marker the selection is expected to hold (``delta``: its own
+    ``_delta_log/``; ``iceberg``: ``metadata/`` or a direct ``*.metadata.json``): any other table
+    evidence there blocks, and so does its absence.
+    """
+    prefix, rel = await _way(store, directories, budget, max_depth, local)
     objs, dirs = await _list(store, prefix, rel, budget, local, len(directories), max_depth)
     kind, _, evidence, _, _, _ = classify([o["name"] for o in objs], dirs)
+    if marker and kind == marker:
+        return rel, objs, dirs
     if kind in TABLE_KINDS:
         raise _Halt("blocked", f"marker found at {shown(rel) or '.'}: {evidence[0]}")
+    if marker:
+        name = "a Delta" if marker == "delta" else "an Iceberg"
+        raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: the selection is now {kind}, not {name} table")
     return rel, objs, dirs
 
 
-async def _enumerate(store: Any, rel: str, root_depth: int, objs: list[dict[str, Any]], dirs: list[str], budget: Budget, concurrency: int, max_depth: int, local: Path | None) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+async def _enumerate(store: Any, rel: str, root_depth: int, objs: list[dict[str, Any]], dirs: list[str], budget: Budget, concurrency: int, max_depth: int, local: Path | None, *, pydala: bool = False) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
     """I2: every branch only hive segments, every leaf only Parquet files, one key sequence, one depth.
 
     ``root_depth`` is the depth of the selection directory below the scan root (for the depth
@@ -258,6 +300,8 @@ async def _enumerate(store: Any, rel: str, root_depth: int, objs: list[dict[str,
                 raise item
             rel, depth, (objs, dirs) = item
             here = depth - root_depth  # levels count from the selection root
+            if pydala and here == 0:
+                objs = [o for o in objs if o["name"] not in SIDECARS]
             markers = [m for m in MARKER_DIRS if m in dirs]
             if markers:
                 raise _Halt("blocked", f"marker {markers[0]} found below the selection at {shown(rel)}")
@@ -340,16 +384,287 @@ async def _schema(store: Any, path: str, listed: dict[str, Any], keys: list[str]
     return decoder(footer + trailer, keys)
 
 
-async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name: str, limits: dict[str, Any], decoder: Callable[..., list[dict[str, Any]]]) -> dict[str, Any]:
+async def _log(store: Any, path: str, budget: Budget, limits: dict[str, Any], local: Path | None, decoder: Callable[[bytes], dict[str, list[dict[str, Any]]]]) -> tuple[list[str], list[str], list[dict[str, Any]], dict[str, Any]]:
+    """T2: the current Delta state from the log alone, under the cumulative metadata budget.
+
+    Returns (files, partition keys, fields, binding). One listing of ``_delta_log/`` plans the read:
+    every needed log object is fetched whole, and only when all of them fit into ``max_metadata_bytes``
+    (the bytes are charged to the budget as they are requested); the log is listed again afterwards, so
+    a change during the inspection is incomplete. Commits are applied above the newest complete
+    checkpoint, never below a gap.
+    """
+    base = "" if path == "." else path
+    segments = [] if path == "." else path[:-1].split("/")
+    await _walk(store, segments, budget, limits["max_depth"], local, marker="delta")  # the way and the table root: no other table evidence
+    prefix, depth = base + "_delta_log/", len(segments) + 1
+    where = f"{shown(base[:-1]) or '.'}/_delta_log"
+    objs, dirs = await _list(store, prefix, prefix, budget, local, depth, limits["max_depth"])
+    if dirs:
+        raise _Halt("blocked", f"unsupported entry below {where}: a directory such as catalog-managed or compacted commits")
+    try:
+        plan = _delta.plan_log(objs)
+    except _delta.Unsupported as e:
+        raise _Halt("blocked", str(e)) from None
+    needed = plan["checkpoint"] + plan["commits"]
+    total = sum(o["size"] for o in needed)
+    emit("log", version=plan["version"], objects=len(needed), calls=budget.calls)
+    if total > limits["max_metadata_bytes"]:
+        raise _Halt("incomplete", f"metadata budget {limits['max_metadata_bytes']} exhausted before the log was read: {total} bytes in {len(needed)} log object(s)")
+
+    async def fetch(entry: dict[str, Any]) -> Any:
+        name = f"{where}/{shown(entry['name'])}"
+        try:
+            data, meta, got = await budget.run(ranged, store, prefix + entry["name"], 0, entry["size"], charge=entry["size"])
+        except BudgetExhausted as e:
+            return _Halt("incomplete", f"budget exhausted before {name} could be read: {e}")
+        except OperationFailed as e:
+            return _Halt("incomplete", f"reading {name} failed ({e.status}): {e.message}")
+        if identity(meta) != identity(entry) or got != (0, entry["size"]) or len(data) != entry["size"]:
+            return _Halt("incomplete", f"source changed while reading {name}: size, ETag, modification time or version differ from the listing")
+        return data
+
+    bodies = await pooled(limits["concurrency"], needed, fetch)
+    for body in bodies:
+        if isinstance(body, _Halt):
+            raise body
+    state, parts = _delta.State(), len(plan["checkpoint"])
+    try:
+        columns: dict[str, list[dict[str, Any]]] = {}
+        for body in bodies[:parts]:
+            try:
+                decoded = decoder(body)
+            except Exception as e:  # ArrowInvalid, NotImplemented, OSError: damaged, truncated or encrypted
+                raise _Halt("blocked", f"format conflict: a checkpoint is not decodable ({type(e).__name__})") from e
+            for name, rows in decoded.items():  # a multi-part checkpoint spreads its actions over the parts: validate the whole
+                columns.setdefault(name, []).extend(rows)
+        if parts:
+            state.checkpoint(columns)
+        for entry, body in zip(plan["commits"], bodies[parts:], strict=True):
+            try:
+                lines = body.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise _Halt("blocked", f"format conflict: commit {shown(entry['name'])} is not UTF-8") from e
+            for line in lines.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    action = json.loads(line, object_pairs_hook=_pairs)  # a repeated key is not one action: readers could pick different values
+                except ValueError as e:
+                    why = "carries a duplicate key" if str(e) == "duplicate mapping key" else "is not one JSON action per line"
+                    raise _Halt("blocked", f"format conflict: commit {shown(entry['name'])} {why}") from e
+                state.apply(action)
+    except _delta.Unsupported as e:
+        raise _Halt("blocked", str(e)) from None
+    again, dirs = await _list(store, prefix, prefix, budget, local, depth, limits["max_depth"])
+    if dirs or {(o["name"], *identity(o)) for o in objs} != {(o["name"], *identity(o)) for o in again}:
+        raise _Halt("incomplete", f"the log at {where} changed during the inspection: commits or checkpoints differ from the first listing")
+    if not state.has_protocol or not state.has_metadata:
+        raise _Halt("blocked", "table conflict: the log carries no protocol or no table metadata")
+    if not state.active:
+        raise _Halt("blocked", "the table has no active file: an empty table is not bound")
+    binding = {"format": "delta", "path": path, "table_id": state.table_id, "version": plan["version"]}
+    return sorted(base + p for p in state.active), state.partition_keys, state.fields, binding
+
+
+async def _table(store: Any, spec: Any, path: str, budget: Budget, limits: dict[str, Any], local: Path | None, metadata_path: str | None) -> tuple[list[str], list[str], list[dict[str, Any]], dict[str, Any]]:
+    """T3: the current snapshot of an Iceberg table from the metadata file the caller confirmed.
+
+    Returns (files, partition keys, fields, binding). ``metadata_path`` is relative to the table
+    root and names one listed file; nothing looks for a newer or larger metadata file. Only that
+    file, the manifest list of the snapshot it names and that list's manifests are read, each whole
+    and only after the cumulative ``max_metadata_bytes`` admitted the stage (the metadata, then
+    the manifest list, then every manifest at once). Every object is seen in a listing of its
+    directory first and must answer with the listed identity; every directory read from is listed
+    again afterwards, so an object that changed meanwhile is incomplete. A data file is never
+    opened or listed.
+    """
+    if not metadata_path:  # inspect() refuses this before a store exists; the guard keeps the contract of this function
+        raise ValueError("an Iceberg table needs metadata_path: the current metadata file, confirmed by the caller, relative to the table root")
+    base = "" if path == "." else path
+    _, objs, dirs = await _walk(store, [] if path == "." else path[:-1].split("/"), budget, limits["max_depth"], local, marker="iceberg")
+    table = "file://" + spec.root.rstrip("/") if spec.local is not None else spec.root.rstrip("/")  # the scan root as a URI of the store
+    table += "/" + base[:-1] if base else ""  # the table root is the scan root and the candidate path
+    root_prefix = base  # the listing prefix of the table root: "" or the candidate path with its slash
+    listed: dict[str, tuple[list[dict[str, Any]], list[str]]] = {root_prefix: (objs, dirs)}
+    touched: dict[str, set[str]] = {}  # every directory read from -> the names read below it, re-listed at the end
+    used = 0
+
+    def afford(size: int, what: str, objects: int) -> None:
+        if used + size > limits["max_metadata_bytes"]:
+            raise _Halt("incomplete", f"metadata budget {limits['max_metadata_bytes']} exhausted before {what} {'were' if objects > 1 else 'was'} read: {used + size} bytes in {objects} metadata object(s)")
+
+    async def entry(rel: str) -> dict[str, Any]:
+        """The listing entry of one root-relative file: its directory is listed once (the table root listing reused)."""
+        parent, _, name = rel.rpartition("/")
+        prefix = f"{parent}/" if parent else ""
+        if prefix not in listed:
+            listed[prefix] = await _list(store, prefix, prefix, budget, local, prefix.count("/"), limits["max_depth"])
+        found = [o for o in listed[prefix][0] if o["name"] == name]
+        if len(found) != 1:
+            raise _Halt("incomplete", f"source missing: {shown(rel)} is not listed in {shown(parent) or '.'}")
+        return found[0]
+
+    async def fetch(item: tuple[str, dict[str, Any]]) -> Any:
+        rel, listed_entry = item
+        name = shown(rel)
+        try:
+            data, meta, got = await budget.run(ranged, store, rel, 0, listed_entry["size"], charge=listed_entry["size"])
+        except BudgetExhausted as e:
+            return _Halt("incomplete", f"budget exhausted before {name} could be read: {e}")
+        except OperationFailed as e:
+            return _Halt("incomplete", f"reading {name} failed ({e.status}): {e.message}")
+        if identity(meta) != identity(listed_entry) or got != (0, listed_entry["size"]) or len(data) != listed_entry["size"]:
+            return _Halt("incomplete", f"source changed while reading {name}: size, ETag, modification time or version differ from the listing")
+        return data
+
+    async def signature(rel: str, listed_entry: dict[str, Any]) -> Any:
+        """T1: the first four bytes of a manifest list or manifest must be the Avro object container magic, read as
+        one ranged GET before the whole object: a data file that the metadata names as metadata is never
+        fetched whole, so no row of it is read."""
+        name, width = shown(rel), len(_iceberg.AVRO_MAGIC)
+        if listed_entry["size"] < width:
+            return _Halt("blocked", f"format conflict: {name} is too short for an Avro object container file: nothing is read")
+        try:
+            data, meta, got = await budget.run(ranged, store, rel, 0, width, charge=width)
+        except BudgetExhausted as e:
+            return _Halt("incomplete", f"budget exhausted before the signature of {name} could be read: {e}")
+        except OperationFailed as e:
+            return _Halt("incomplete", f"reading the signature of {name} failed ({e.status}): {e.message}")
+        if identity(meta) != identity(listed_entry) or got != (0, width) or len(data) != width:
+            return _Halt("incomplete", f"source changed while reading the signature of {name}: size, ETag, modification time or version differ from the listing")
+        if data != _iceberg.AVRO_MAGIC:
+            return _Halt("blocked", f"format conflict: {name} is not an Avro object container file: nothing beyond its first {width} bytes is read")
+        return data
+
+    async def read(rel: str, what: str, avro: bool = False) -> bytes:
+        nonlocal used
+        listed_entry = await entry(rel)
+        touched.setdefault(_prefix(rel), set()).add(_name(rel))  # the pointer and the list: re-listed at the end
+        if avro:
+            afford(len(_iceberg.AVRO_MAGIC), f"the signature of {shown(rel)}", 1)
+            first = await signature(rel, listed_entry)
+            if isinstance(first, _Halt):
+                raise first
+            used += len(_iceberg.AVRO_MAGIC)
+        afford(listed_entry["size"], what, 1)
+        body = await fetch((rel, listed_entry))
+        if isinstance(body, _Halt):
+            raise body
+        used += listed_entry["size"]
+        return body
+
+    metadata_rel = base + metadata_path
+    try:
+        table_meta = _iceberg.metadata(await read(metadata_rel, "the table metadata"), table)
+        rows = _iceberg.manifest_list(await read(base + table_meta["manifest_list"], "the manifest list", avro=True), limits["max_metadata_bytes"])
+    except _iceberg.Unsupported as e:
+        raise _Halt("blocked", str(e)) from None
+    planned: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    spec_ids: set[int] = set()
+    try:
+        for row in rows:
+            manifest = _iceberg.resolve(row["manifest_path"], table)
+            if manifest in seen:
+                raise _iceberg.Unsupported(f"table conflict: manifest {shown(manifest)} is listed twice")
+            seen.add(manifest)
+            spec_ids.add(row["partition_spec_id"])
+            listed_entry = await entry(base + manifest)
+            if listed_entry["size"] != row["manifest_length"]:
+                raise _iceberg.Unsupported(f"table conflict: manifest {shown(manifest)} is {listed_entry['size']} bytes on the store and {row['manifest_length']} in the manifest list")
+            planned.append((base + manifest, listed_entry))
+        if not rows:
+            raise _iceberg.Unsupported("the table has no active file: an empty snapshot is not bound")
+        if len(spec_ids) != 1 or next(iter(spec_ids)) not in table_meta["specs"]:
+            raise _iceberg.Unsupported(f"table conflict: the manifests of the current snapshot name partition spec(s) {sorted(spec_ids)}; the metadata lists {sorted(table_meta['specs'])}")
+    except _iceberg.Unsupported as e:
+        raise _Halt("blocked", str(e)) from None
+    for rel, _ in planned:
+        touched.setdefault(_prefix(rel), set()).add(_name(rel))
+    total = sum(listed_entry["size"] for _, listed_entry in planned)
+    emit("table", snapshot=table_meta["snapshot_id"], manifests=len(planned), calls=budget.calls)
+    afford(len(_iceberg.AVRO_MAGIC) * len(planned), "the signatures of the manifests", len(planned))
+    for first in await pooled(limits["concurrency"], planned, lambda item: signature(item[0], item[1])):
+        if isinstance(first, _Halt):
+            raise first
+    used += len(_iceberg.AVRO_MAGIC) * len(planned)
+    afford(total, "the manifests", len(planned))
+    bodies = await pooled(limits["concurrency"], planned, fetch)
+    for body in bodies:
+        if isinstance(body, _Halt):
+            raise body
+    used += total
+    state = _iceberg.State(table)
+    try:
+        for (rel, _), body in zip(planned, bodies, strict=True):
+            state.entries(_iceberg.manifest(body, limits["max_metadata_bytes"]), shown(rel))
+        files = state.finish()
+    except _iceberg.Unsupported as e:
+        raise _Halt("blocked", str(e)) from None
+    for prefix, names in touched.items():  # the pointer and every object it led to: unchanged since they were listed
+        again, _ = await _list(store, prefix, prefix, budget, local, prefix.count("/"), limits["max_depth"])
+        before = {o["name"]: identity(o) for o in listed[prefix][0] if o["name"] in names}
+        after = {o["name"]: identity(o) for o in again if o["name"] in names}
+        if before != after:
+            raise _Halt("incomplete", f"the metadata at {shown(prefix) or '.'} changed during the inspection: a read file differs from its first listing")
+    binding = {
+        "format": "iceberg", "path": path, "table_uuid": table_meta["table_uuid"], "metadata_path": metadata_rel,
+        "snapshot_id": table_meta["snapshot_id"],
+    }
+    return sorted(base + p for p in files), table_meta["specs"][next(iter(spec_ids))], table_meta["fields"], binding
+
+
+async def _catalog_table(spec: Any, catalog: Path, budget: Budget, limits: dict[str, Any], schema: str, table: str) -> tuple[list[str], list[str], list[dict[str, Any]], dict[str, Any]]:
+    """T4: one table of a local DuckLake catalog from one consistent read (``_ducklake.bind``): the catalog is
+    observed, opened read-only by the optional extra and observed again; no data file is opened or listed.
+    Returns (files, partition keys, fields, binding); the binding's path is the table's data path."""
+    try:
+        _, files, fields, binding = await _ducklake.bind(catalog, spec.root, schema, table, budget, limits)  # the path is the binding's
+    except _ducklake.Halted as h:
+        raise _Halt(h.status, h.reason) from None
+    except _ducklake.Unsupported as e:
+        raise _Halt("blocked", str(e)) from None
+    return files, [], fields, binding
+
+
+def _prefix(rel: str) -> str:
+    parent = rel.rpartition("/")[0]
+    return f"{parent}/" if parent else ""
+
+
+def _name(rel: str) -> str:
+    return rel.rpartition("/")[2]
+
+
+async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name: str, limits: dict[str, Any], decoder: Callable[..., Any] | None, as_format: str | None = None, metadata_path: str | None = None, catalog: Path | None = None, schema: str | None = None, table: str | None = None) -> dict[str, Any]:
+    """One selection: Parquet files, a Hive dataset or an explicit group through their footer ranges, a Delta
+    table through its log alone (``decoder`` is then the checkpoint decoder instead of the footer decoder), an
+    Iceberg table through the metadata file ``metadata_path`` confirms, or a DuckLake table through the local
+    catalog ``catalog`` names (no store is opened then; the data path is the catalog's, not a candidate's)."""
     budget = Budget(limits["max_calls"], limits["deadline_s"], limits["call_timeout_s"])
-    path = candidate["path"]
+    path: str = candidate["path"] if isinstance(candidate["path"], str) else "."
     finding: dict[str, Any] = {
         "version": 1, "type": "inspection", "generated": None, "root": spec.root, "connection": spec.connection,
         "path": path, "kind": candidate["kind"], "name": name, "budget": {k: limits[k] for k in (*LIMITS, "max_footer_bytes")},
     }
+    if as_format:
+        finding.update(version=2, kind=as_format, binding=None)
+        finding["budget"]["max_metadata_bytes"] = limits["max_metadata_bytes"]
     max_depth, local, concurrency = limits["max_depth"], spec.local, limits["concurrency"]
+    files: list[tuple[str, dict[str, Any]]] = []  # every file whose footer ranges are read, with its listing
+    paths: list[str] = []  # a Delta or Iceberg table: the files its metadata names; no footer is read
+    keys: list[str] = []
+    fields: list[dict[str, Any]] | None = None
+    binding: dict[str, Any] | None = None
     try:
-        if candidate["kind"] == "file":
+        if as_format == "ducklake":
+            paths, keys, fields, binding = await _catalog_table(spec, cast(Path, catalog), budget, limits, cast(str, schema), cast(str, table))
+            finding["path"] = binding["path"]
+        elif as_format == "delta":
+            paths, keys, fields, binding = await _log(store, path, budget, limits, local, cast(Callable[..., Any], decoder))
+        elif as_format == "iceberg":
+            paths, keys, fields, binding = await _table(store, spec, path, budget, limits, local, metadata_path)
+        elif candidate["kind"] == "file":
             rel, objs, dirs = await _walk(store, path.split("/")[:-1], budget, max_depth, local)
             target = next((o for o in objs if o["name"] == path.rsplit("/", 1)[-1]), None)
             if target is None:
@@ -360,12 +675,21 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
             segments = [] if path == "." else path[:-1].split("/")
             rel, objs, dirs = await _walk(store, segments, budget, max_depth, local)
             kind = classify([o["name"] for o in objs], dirs)[0]
-            if kind != "hive":
-                raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: the selection is now {kind}, not a hive layout")
-            files, keys = await _enumerate(store, rel, len(segments), objs, dirs, budget, concurrency, max_depth, local)
-        fields: list[dict[str, Any]] | None = None
+            if as_format == "pydala" and (candidate["kind"] == "file-group") == bool(dirs):
+                now = "a hive layout" if dirs else "a flat group"
+                raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: the selected {candidate['kind']} is now {now}")
+            if as_format and (as_format == "parquet-group" or (as_format == "pydala" and not dirs)):
+                data = [o for o in objs if not (as_format == "pydala" and o["name"] in SIDECARS)]
+                if dirs or len(data) < 2 or any(not o["name"].lower().endswith(".parquet") for o in data):
+                    raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: a group needs at least two direct Parquet files and no other entries")
+                files, keys = sorted(((rel + o["name"], o) for o in data), key=lambda f: f[0]), []
+                emit("files", total=len(files), calls=budget.calls)
+            else:
+                if kind != "hive":
+                    raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: the selection is now {kind}, not a hive layout")
+                files, keys = await _enumerate(store, rel, len(segments), objs, dirs, budget, concurrency, max_depth, local, pydala=as_format == "pydala")
         for done, (file, obj) in enumerate(files, start=1):
-            own = await _schema(store, file, obj, keys, budget, limits["max_footer_bytes"], decoder)
+            own = await _schema(store, file, obj, keys, budget, limits["max_footer_bytes"], cast(Callable[..., Any], decoder))
             emit("checked", done=done, total=len(files), calls=budget.calls)
             if fields is None:
                 fields = own
@@ -374,25 +698,34 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
     except _Halt as h:
         finding.update(status=h.status, reason=h.reason, partition_keys=[], files=[], fields=[])
     else:
-        finding.update(status="verified", reason=None, partition_keys=keys, files=[f for f, _ in files], fields=fields)
+        finding.update(status="verified", reason=None, partition_keys=keys, files=paths if as_format in TABLES else [f for f, _ in files], fields=fields)
+        if binding is not None:
+            finding["binding"] = binding
+    if as_format and finding["status"] == "verified" and binding is None:
+        finding["binding"] = {"format": "parquet", "path": path}
     finding["generated"] = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     finding["used"] = budget.used() | {"range_bytes": budget.range_bytes}
+    if as_format:
+        finding["used"]["metadata_bytes"] = budget.range_bytes if as_format in TABLES else 0  # the metadata objects requested, the catalog for DuckLake
     return finding
 
 
 def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     """Strict inspection v1 shape including binding form and type mapping (O1); export relies on it."""
-    exact_keys(doc, FINDING_KEYS, (), "finding")
-    if expect(doc, "version", int) != 1 or expect(doc, "type", str) != "inspection":
+    if type(doc.get("version")) is not int:
+        raise ValueError("finding needs an integer version")
+    version = doc["version"]
+    exact_keys(doc, FINDING_KEYS + (("binding",) if version == 2 else ()), (), "finding")
+    if version not in (1, 2) or expect(doc, "type", str) != "inspection":
         raise ValueError("unsupported finding version or type")
     expect(doc, "generated", str)
     root = expect(doc, "root", str)
     connection = check_connection(expect(doc, "connection", dict), "connection")
     check_root(root, connection["store"])
     path, kind, name = expect(doc, "path", str), expect(doc, "kind", str), expect(doc, "name", str)
-    if kind not in ("file", "hive") or not NAME.fullmatch(name):
-        raise ValueError("finding needs kind file|hive and a valid dataset name")
-    if not safe_path(path, directory=kind == "hive") or (kind == "file" and not path.lower().endswith(".parquet")):
+    if kind not in (("file", "hive") if version == 1 else ("parquet-group", "pydala", "delta", "iceberg", "ducklake")) or not NAME.fullmatch(name):
+        raise ValueError("finding needs a supported kind and a valid dataset name")
+    if not safe_path(path, directory=kind != "file") or (kind == "file" and not path.lower().endswith(".parquet")):
         raise ValueError("finding path does not fit its kind")
     status = expect(doc, "status", str)
     if status not in ("verified", "blocked", "incomplete"):
@@ -400,22 +733,46 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     reason = expect(doc, "reason", str, none=True)
     if (status == "verified") != (reason is None):
         raise ValueError("only a verified finding has no reason")
-    budget = exact_keys(expect(doc, "budget", dict), (*LIMITS, "max_footer_bytes"), (), "budget")
+    budget = exact_keys(expect(doc, "budget", dict), (*LIMITS, "max_footer_bytes", *(("max_metadata_bytes",) if version == 2 else ())), (), "budget")
     validate_budget(**budget)
-    used = exact_keys(expect(doc, "used", dict), ("calls", "elapsed_s", "range_bytes"), (), "used")
+    if version == 2 and (type(budget["max_metadata_bytes"]) is not int or budget["max_metadata_bytes"] < 1):
+        raise ValueError("max_metadata_bytes must be an integer >= 1")
+    used = exact_keys(expect(doc, "used", dict), ("calls", "elapsed_s", "range_bytes", *(("metadata_bytes",) if version == 2 else ())), (), "used")
+    if version == 2 and (type(used["metadata_bytes"]) is not int or used["metadata_bytes"] < 0 or (kind not in TABLES and used["metadata_bytes"] > 0) or (kind in TABLES and used["metadata_bytes"] > budget["max_metadata_bytes"])):
+        raise ValueError("Parquet groups read no metadata object; a Delta, Iceberg or DuckLake table reads at most max_metadata_bytes of its metadata")
     if expect(used, "calls", int) < 0 or expect(used, "range_bytes", int) < 0 or not 0 <= expect(used, "elapsed_s", int, float) < float("inf"):
         raise ValueError("used counters must be non-negative and finite")
     keys, files, fields = string_list(doc["partition_keys"], "partition_keys"), string_list(doc["files"], "files"), doc["fields"]
     if not isinstance(fields, list) or not all(isinstance(f, dict) for f in fields):
         raise ValueError("field 'fields' must be a list of mappings")
     if status != "verified":
-        if keys or files or fields:
+        if keys or files or fields or (version == 2 and doc["binding"] is not None):
             raise ValueError("a blocked or incomplete finding carries no binding")
         return doc
     if not files or not fields or len(set(files)) != len(files) or files != sorted(files):
         raise ValueError("a verified finding needs unique, path-ordered files and non-empty fields")
-    _check_fields(fields, keys)
-    if kind == "file":
+    _check_fields(fields, keys, kind)
+    if version == 2:
+        if any(not safe_path(file, directory=False) for file in files):
+            raise ValueError("binding files must be safe relative paths")
+        if kind == "delta":
+            return _check_delta_binding(doc, path, files, keys, fields)
+        if kind == "iceberg":
+            return _check_iceberg_binding(doc, path, files, keys, fields)
+        if kind == "ducklake":
+            return _check_ducklake_binding(doc, path, files, keys, fields)
+        binding = exact_keys(doc["binding"], ("format", "path"), (), "binding")
+        if binding != {"format": "parquet", "path": path}:
+            raise ValueError("binding must name the selected Parquet dataset root")
+        if keys:
+            if kind != "pydala":
+                raise ValueError("a flat Parquet group has no partition keys")
+            _check_hive_binding(path, keys, files)
+        else:
+            base = "" if path == "." else path
+            if len(files) < 2 or any(not f.startswith(base) or not safe_path(f[len(base):], directory=False) or "/" in f[len(base):] or not f.lower().endswith(".parquet") for f in files):
+                raise ValueError("a flat group needs at least two direct Parquet files")
+    elif kind == "file":
         if files != [path] or keys:
             raise ValueError("a verified file finding binds exactly its own path and no partition keys")
     else:
@@ -423,18 +780,82 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     return doc
 
 
-def _check_fields(fields: list[dict[str, Any]], keys: list[str]) -> None:
+def _check_delta_binding(doc: dict[str, Any], path: str, files: list[str], keys: list[str], fields: list[dict[str, Any]]) -> dict[str, Any]:
+    """A verified Delta finding binds format delta, the selected table root, the table id and the version its log named."""
+    binding = exact_keys(doc["binding"], ("format", "path", "table_id", "version"), (), "binding")
+    if (
+        binding["format"] != "delta" or binding["path"] != path or not isinstance(binding["table_id"], str)
+        or not _delta.TABLE_ID.fullmatch(binding["table_id"]) or type(binding["version"]) is not int or binding["version"] < 0
+    ):
+        raise ValueError("a Delta binding names format delta, the selected table root, its table id and its version")
+    base = "" if path == "." else path
+    try:
+        for file in files:
+            if not file.startswith(base):
+                raise _delta.Unsupported("")
+            _delta.check_path(file[len(base) :])
+    except _delta.Unsupported:
+        raise ValueError("Delta binding files are plain relative paths below the table root") from None
+    names = {f["name"].lower() for f in fields}
+    if any(k.lower() not in names for k in keys):
+        raise ValueError("Delta partition keys are table columns")
+    return doc
+
+
+def _check_iceberg_binding(doc: dict[str, Any], path: str, files: list[str], keys: list[str], fields: list[dict[str, Any]]) -> dict[str, Any]:
+    """A verified Iceberg finding binds format iceberg, the selected table root, the table uuid, the confirmed
+    metadata file and the snapshot it named."""
+    binding = exact_keys(doc["binding"], ("format", "path", "table_uuid", "metadata_path", "snapshot_id"), (), "binding")
+    if (
+        binding["format"] != "iceberg" or binding["path"] != path or not isinstance(binding["table_uuid"], str)
+        or not GUID.fullmatch(binding["table_uuid"]) or type(binding["snapshot_id"]) is not int or binding["snapshot_id"] < 0
+    ):
+        raise ValueError("an Iceberg binding names format iceberg, the selected table root, its table uuid, the confirmed metadata file and its snapshot id")
+    base = "" if path == "." else path
+    metadata = binding["metadata_path"]
+    if not isinstance(metadata, str) or not metadata.startswith(base) or not _iceberg.plain(metadata[len(base) :]):
+        raise ValueError("an Iceberg binding names the confirmed metadata file below the table root")
+    if any(not file.startswith(base) or not _iceberg.plain(file[len(base) :]) for file in files):
+        raise ValueError("Iceberg binding files are plain relative paths below the table root")
+    names = {f["name"].lower() for f in fields}
+    if any(k.lower() not in names for k in keys):
+        raise ValueError("Iceberg partition keys are table columns")
+    return doc
+
+
+def _check_ducklake_binding(doc: dict[str, Any], path: str, files: list[str], keys: list[str], fields: list[dict[str, Any]]) -> dict[str, Any]:
+    """A verified DuckLake finding binds format ducklake, the table's data path below the root, the schema and
+    table the caller selected, the table id and the snapshot the catalog was read at."""
+    binding = exact_keys(doc["binding"], ("format", "path", "schema", "table", "table_id", "snapshot_id"), (), "binding")
+    if (
+        binding["format"] != "ducklake" or binding["path"] != path or not isinstance(binding["schema"], str) or not NAME.fullmatch(binding["schema"])
+        or not isinstance(binding["table"], str) or not NAME.fullmatch(binding["table"]) or type(binding["table_id"]) is not int or binding["table_id"] < 0
+        or type(binding["snapshot_id"]) is not int or binding["snapshot_id"] < 0
+    ):
+        raise ValueError("a DuckLake binding names format ducklake, the table's data path below the root, its schema and table, the table id and the snapshot id")
+    base = "" if path == "." else path
+    if any(not file.startswith(base) or not safe_path(file[len(base) :], directory=False) or any(c in file for c in "%\\") for file in files):
+        raise ValueError("DuckLake binding files are plain relative paths below the table's data path")
+    if keys:
+        raise ValueError("a DuckLake table has no partition keys in this release")
+    return doc
+
+
+def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str) -> None:
     names: set[str] = set()
     for f in fields:
         exact_keys(f, FIELD_KEYS, (), "field")
         column = expect(f, "name", str)
         physical, datatype = expect(f, "physical", str), expect(f, "datatype", str)
-        expect(f, "logical", str, none=True)
+        logical = expect(f, "logical", str, none=True)
         expect(f, "nullable", bool)
-        if not NAME.fullmatch(column) or column.lower() in names or column.lower() in {k.lower() for k in keys}:
-            raise ValueError("field names must be valid and unique, and must not repeat a partition key")
+        if not NAME.fullmatch(column) or column.lower() in names or (kind not in TABLES and column.lower() in {k.lower() for k in keys}):
+            raise ValueError("field names must be valid and unique, and must not repeat a partition key")  # a table's partition columns are table columns
         names.add(column.lower())
-        if map_datatype(physical, f["logical"]) != datatype:
+        if kind in TABLES:
+            if logical is not None or TABLE_TYPES[kind].map_datatype(physical) != datatype:
+                raise ValueError(f"field {column!r}: datatype does not follow from its table type")
+        elif map_datatype(physical, logical) != datatype:
             raise ValueError(f"field {column!r}: datatype does not follow from its Parquet types")
 
 
@@ -455,10 +876,10 @@ def _check_hive_binding(path: str, keys: list[str], files: list[str]) -> None:
 
 async def inspect(
     root: str,
-    inventory: dict[str, Any],
+    inventory: dict[str, Any] | None,
     *,
-    path: str,
-    name: str,
+    path: str | None = None,
+    name: str = "",
     connection_ref: str | None = None,
     endpoint_url: str | None = None,
     allow_http: bool = False,
@@ -468,30 +889,82 @@ async def inspect(
     region: str | None = None,
     profile: str | None = None,
     auth: str | None = None,
+    account: str | None = None,
     max_calls: int = 1000,
     max_depth: int = 25,
     deadline_s: float = 120.0,
     call_timeout_s: float = 30.0,
     concurrency: int = 8,
     max_footer_bytes: int = DEFAULT_MAX_FOOTER_BYTES,
+    max_metadata_bytes: int = DEFAULT_MAX_METADATA_BYTES,
+    as_format: str | None = None,
+    metadata_path: str | None = None,
+    catalog: str | None = None,
+    schema: str | None = None,
+    table: str | None = None,
 ) -> dict[str, Any]:
     """Inspect exactly one selection of an inventory afresh (I1). Nothing is read before
-    document, path, name, root and connection agree; a missing extra raises ImportError."""
+    document, path, name, root and connection agree; a missing extra raises ImportError.
+
+    ``as_format="delta"`` binds the current state of a Delta table from its log alone (T2): classic
+    checkpoints and contiguous commits below the allowed root, never a data file, under the
+    cumulative ``max_metadata_bytes``. ``as_format="iceberg"`` binds the snapshot that the metadata
+    file ``metadata_path`` names (T3): the caller confirms that file relative to the table root, and
+    only it, the snapshot's manifest list and its manifests are read under the same budget, each Avro
+    object after a four-byte signature read proved it to be one.
+
+    ``as_format="ducklake"`` with ``inventory=None`` binds one table of the local DuckLake catalog
+    ``catalog`` (T4): ``schema`` and ``table`` select it, ``path`` is derived and must be omitted. The
+    catalog is opened read-only by the ``ducklake`` extra and read in one transaction; its size must
+    fit ``max_metadata_bytes`` before it is opened, and it is observed again after the read."""
     limits = {
         "max_calls": max_calls, "max_depth": max_depth, "deadline_s": deadline_s,
         "call_timeout_s": call_timeout_s, "concurrency": concurrency, "max_footer_bytes": max_footer_bytes,
     }
     validate_budget(**limits)
+    if as_format not in (None, "parquet-group", "pydala", "delta", "iceberg", "ducklake"):
+        raise ValueError("as_format must be parquet-group, pydala, delta, iceberg or ducklake")
+    if as_format == "iceberg" and metadata_path is None:
+        raise ValueError("an Iceberg table needs metadata_path: the current metadata file, confirmed by the caller, relative to the table root")
+    if metadata_path is not None and (as_format != "iceberg" or not isinstance(metadata_path, str) or not _iceberg.plain(metadata_path)):
+        raise ValueError("metadata_path is only allowed for an Iceberg table and must be a plain relative file path below the table root")
+    if type(max_metadata_bytes) is not int or max_metadata_bytes < 1:
+        raise ValueError("max_metadata_bytes must be an integer >= 1")
+    limits["max_metadata_bytes"] = max_metadata_bytes
+    catalog_file: Path | None = None
+    if as_format == "ducklake":
+        if any(value is not None for value in (inventory, path, metadata_path)):
+            raise ValueError("a DuckLake table is chosen by catalog, schema and table: inventory, path and metadata_path are not allowed")
+        for label, value in (("schema", schema), ("table", table)):
+            if not isinstance(value, str) or not NAME.fullmatch(value):
+                raise ValueError(f"{label} must match [A-Za-z_][A-Za-z0-9_]{{0,127}}")
+        catalog_file = _ducklake.catalog_path(catalog)
+        _ducklake.reader()  # before any access: a missing extra must not touch the catalog
+    elif any(value is not None for value in (catalog, schema, table)):
+        raise ValueError("catalog, schema and table are only allowed for a DuckLake table")
     spec = plan_root(
         root, endpoint_url=endpoint_url, allow_http=allow_http, connection_ref=connection_ref,
         access_key_id=access_key_id, secret_access_key=secret_access_key, session_token=session_token, region=region,
-        profile=profile, auth=auth,
+        profile=profile, auth=auth, account=account,
     )
-    validate_inventory(inventory)
-    if inventory["root"] != spec.root or inventory["connection"] != spec.connection:
-        raise ValueError("inventory root or connection does not match the given root and connection parameters")
-    candidate = select_candidate(inventory, path)
+    if as_format == "ducklake":
+        if spec.local is None:
+            raise ValueError("a DuckLake catalog needs a local root: its data files are resolved below the root")
+        candidate, decoder, store = {"path": None, "kind": "ducklake"}, None, None
+    else:
+        if inventory is None:
+            raise ValueError("inspect needs an inventory, unless --as ducklake selects a table by catalog, schema and table")
+        checked = validate_inventory(inventory)
+        if checked["root"] != spec.root or checked["connection"] != spec.connection:
+            raise ValueError("inventory root or connection does not match the given root and connection parameters")
+        candidate = select_candidate(checked, path, as_format)
+        if as_format == "delta":
+            decoder = _checkpoint_decoder()
+        elif as_format == "iceberg":
+            decoder = None  # Iceberg metadata is JSON and Avro: the standard library decodes it, no extra is needed
+        else:
+            decoder = _decoder()  # before any storage access: a missing extra must not touch the source
+        store = spec.open()
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise ValueError("name must match [A-Za-z_][A-Za-z0-9_]{0,127}")
-    decoder = _decoder()  # before any storage access: a missing extra must not touch the source
-    return await _unwrap(_inspect_store(spec.open(), spec, candidate, name, limits, decoder))
+    return await _unwrap(_inspect_store(store, spec, candidate, name, limits, decoder, as_format, metadata_path, catalog_file, schema, table))

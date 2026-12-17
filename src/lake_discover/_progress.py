@@ -22,6 +22,9 @@ PHRASES = {
     "way": lambda c: f"listing the way: {c['step']} of {c['total']}",
     "files": lambda c: f"footers: 0 of {c['total']} file(s)",
     "checked": lambda c: f"footers: {c['done']} of {c['total']} file(s)",
+    "log": lambda c: f"Delta log: version {c['version']}, {c['objects']} log object(s) to read",
+    "table": lambda c: f"Iceberg snapshot {c['snapshot']}: {c['manifests']} manifest(s) to read",
+    "catalog": lambda c: f"DuckLake catalog: snapshot {c['snapshot']}, {c['tables']} table(s)",
 }
 
 

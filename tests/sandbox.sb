@@ -1,6 +1,10 @@
 ; Seatbelt profile for the test suite (tests/sandbox.sh): loopback only.
-; Every outbound connection is denied, DNS included; child processes inherit the restriction.
+; Every outbound connection is denied; child processes inherit the restriction. The resolver services are
+; denied as well (without that, libinfo still answered DNS lookups on macOS 26): conftest proves each denial.
 (version 1)
 (allow default)
 (deny network-outbound)
 (allow network-outbound (remote ip "localhost:*"))
+(deny mach-lookup (global-name "com.apple.mDNSResponder"))
+(deny mach-lookup (global-name "com.apple.mDNSResponder.dnsproxy"))
+(deny mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))

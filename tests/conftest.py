@@ -22,7 +22,7 @@ from loops3 import LoopS3, parquet
 @pytest.fixture(autouse=True)
 def isolated_aws(monkeypatch, tmp_path_factory):
     for name in list(os.environ):
-        if name.startswith("AWS_"):
+        if name.startswith(("AWS_", "AZURE_", "GOOGLE_")):
             monkeypatch.delenv(name, raising=False)
     home = tmp_path_factory.mktemp("aws-home")
     monkeypatch.setenv("AWS_CONFIG_FILE", str(home / "config"))
@@ -45,12 +45,49 @@ def _outbound_restricted() -> bool:
     return lib.sandbox_check(os.getpid(), b"network-outbound", 0, None) == 1
 
 
+RESOLVER_SERVICES = ("com.apple.mDNSResponder", "com.apple.mDNSResponder.dnsproxy", "com.apple.system.opendirectoryd.libinfo")
+# bootstrap_look_up must answer BOOTSTRAP_NOT_PRIVILEGED (1100) with no port, in this process and in a child
+SERVICE_PROBE = (
+    "import ctypes,sys\nlib=ctypes.CDLL('/usr/lib/libSystem.B.dylib')\nport=ctypes.c_uint.in_dll(lib,'bootstrap_port').value\n"
+    "assert port\nfor n in sys.argv[1:]:\n    d=ctypes.c_uint()\n    rc=lib.bootstrap_look_up(port,n.encode(),ctypes.byref(d))\n    print(n,rc,d.value)\n"
+)
+
+
+def _resolver_ipc_failure() -> str | None:
+    """Mach lookups only, no name resolution: why the resolver services are reachable from this process or a child, else None."""
+    system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    port = ctypes.c_uint.in_dll(system, "bootstrap_port").value
+    for name in RESOLVER_SERVICES:  # a failed lookup of one name is not proof (it may only be unknown): 1100 is
+        destination = ctypes.c_uint()
+        if not port or system.bootstrap_look_up(port, name.encode(), ctypes.byref(destination)) != 1100 or destination.value:
+            return f"resolver service {name} is not denied for this process"
+    try:
+        out = subprocess.run([sys.executable, "-c", SERVICE_PROBE, *RESOLVER_SERVICES], check=True, capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "the child's resolver service probe failed"
+    if not all(f"{name} 1100 0" in out for name in RESOLVER_SERVICES):
+        return "a child process can look up a resolver service"
+    return None
+
+
+# a child reports success (exit code 0) only when its connection or lookup went through
+CHILD_TCP = "import socket, sys\nsocket.create_connection((sys.argv[1], 443), timeout=3).close()\n"
+CHILD_DNS = "import socket, sys\nsocket.getaddrinfo(sys.argv[1], 443)\n"
+
+
 def _prove_sandbox() -> tuple[bool, str]:
-    """Active proof, attempted only once outbound is already restricted, so nothing leaves without the profile."""
+    """Active proof, attempted only once outbound is already restricted, so nothing leaves without the profile.
+
+    Order matters: the resolver IPC denials of this process and of a child are verified before the first name
+    lookup, so a profile that leaves the resolver reachable never causes a DNS query; the loopback check comes
+    next, then IPv4, IPv6 and DNS in this process and in a child process, each attempt on its own.
+    """
     if os.environ.get("LAKE_DISCOVER_SANDBOX") != "1":
         return False, "not started through tests/sandbox.sh"
     if not _outbound_restricted():
         return False, "outbound network is not restricted for this process"
+    if failure := _resolver_ipc_failure():
+        return False, failure
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(1)
@@ -62,9 +99,6 @@ def _prove_sandbox() -> tuple[bool, str]:
     finally:
         server.close()
 
-    def child() -> None:
-        subprocess.run([sys.executable, "-c", "import socket; socket.create_connection(('1.1.1.1', 443), timeout=3)"], check=True, capture_output=True)
-
     def denied(attempt) -> bool:
         try:
             attempt()
@@ -72,15 +106,21 @@ def _prove_sandbox() -> tuple[bool, str]:
             return True
         return False
 
+    def child(code: str, host: str) -> None:
+        # a child process tries one route; a connection or lookup that goes through ends it with exit code 0
+        subprocess.run([sys.executable, "-c", code, host], check=True, capture_output=True, timeout=15)
+
     for label, attempt in (
         ("external tcp", lambda: socket.create_connection(("1.1.1.1", 443), timeout=3).close()),
         ("ipv6 tcp", lambda: socket.create_connection(("2606:4700:4700::1111", 443), timeout=3).close()),
         ("dns", lambda: socket.getaddrinfo("s3.eu-west-1.amazonaws.com", 443)),
-        ("a child process", child),
+        ("external tcp in a child", lambda: child(CHILD_TCP, "1.1.1.1")),
+        ("ipv6 tcp in a child", lambda: child(CHILD_TCP, "2606:4700:4700::1111")),
+        ("dns in a child", lambda: child(CHILD_DNS, "example.com")),
     ):
         if not denied(attempt):
             return False, f"{label} is not denied"
-    return True, "outbound denied (tcp, ipv6, dns, child processes), loopback allowed"
+    return True, "outbound denied (tcp, ipv6, dns, in this process and in child processes; resolver services), loopback allowed"
 
 
 _proof: tuple[bool, str] | None = None

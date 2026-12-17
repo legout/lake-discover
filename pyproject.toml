@@ -18,8 +18,18 @@ parquet = [
 aws = [
     "boto3>=1.40,<2",
 ]
+azure = [
+    "azure-identity>=1.25,<2",
+]
+gcs = [
+    "google-auth>=2.40,<3",
+    "requests>=2.32,<3",
+]
 rich = [
     "rich>=14.3,<15",
+]
+ducklake = [
+    "duckdb>=1.5.2,<3",  # reads a local DuckLake catalog read-only; the ducklake extension is never installed or loaded
 ]
 
 [build-system]
@@ -32,6 +42,9 @@ dev = [
     "pytest>=9.2.0",
     "boto3>=1.40,<2",
     "rich>=14.3,<15",
+    "deltalake>=1.7,<2",  # tests only: the independent Delta reader that fixtures are written with and compared against
+    "pyiceberg>=0.12,<0.13",  # tests only: writes the synthetic Iceberg fixtures and reads them back as the independent reference reader
+    "duckdb>=1.5.2,<3",  # tests only: writes the synthetic DuckLake catalogs with the specification's SQL, without any extension
 ]
 docs = [
     "zensical>=0.1.6",
