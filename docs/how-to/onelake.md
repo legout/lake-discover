@@ -1,12 +1,12 @@
-# Connect to Microsoft Fabric OneLake (unreleased)
+# Connect to Microsoft Fabric OneLake
 
-!!! warning "Not in PyPI 0.2.0"
-    This is in the repository only. It is verified only against synthetic loopback tests; no live OneLake or Fabric tenant was used.
+!!! note "Testing scope"
+    Verified only against synthetic loopback tests; no live OneLake or Fabric tenant was used.
 
 OneLake's Files area is read with the `azure` extra and the identity `DefaultAzureCredential` finds. Use the workspace and item **GUIDs** from the Fabric item's URL, not their names. Any hexadecimal case works; documents record both ids in lowercase. `Files` and the prefix are case-sensitive.
 
 ```sh
-uv sync --extra azure --extra parquet
+uv tool install "lake-discover[azure,parquet]==0.3.0"
 lake-discover find onelake://WORKSPACE-GUID/ITEM-GUID/Files/warehouse/ --auth azure-default \
   --format parquet --inventory-out inventory.json
 lake-discover inspect onelake://WORKSPACE-GUID/ITEM-GUID/Files/warehouse/ inventory.json --auth azure-default \

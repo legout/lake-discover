@@ -13,9 +13,9 @@ nav = [
   { "How-to guides" = [
     { "Inspect an existing lake" = "how-to/inspect-lake.md" },
     { "Connect to S3-compatible storage" = "how-to/s3.md" },
-    { "Connect to Azure Blob Storage (unreleased)" = "how-to/azure.md" },
-    { "Connect to Fabric OneLake (unreleased)" = "how-to/onelake.md" },
-    { "Connect to Google Cloud Storage (unreleased)" = "how-to/gcs.md" },
+    { "Connect to Azure Blob Storage" = "how-to/azure.md" },
+    { "Connect to Fabric OneLake" = "how-to/onelake.md" },
+    { "Connect to Google Cloud Storage" = "how-to/gcs.md" },
     { "Build and publish the docs" = "how-to/documentation.md" },
   ] },
   { "Reference" = [

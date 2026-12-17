@@ -45,16 +45,16 @@ lake-discover inspect /data/lake inventory.json \
 
 Use a distinct logical name for each selection. A verified Hive finding includes every selected file and partition key; inspect checks all directories and file footers. If the result is `blocked` or `incomplete`, read its `reason` and run a fresh inspection after resolving the cause. The command exits with code 3 and writes the finding, but it contains no binding.
 
-For a Delta table (unreleased), select the `delta` candidate by its directory path and bind the current state from its log. Data files are never read; the verified finding names the table id and the version it resolved:
+For a Delta table, select the `delta` candidate by its directory path and bind the current state from its log. Data files are never read; the verified finding names the table id and the version it resolved:
 
 ```sh
 lake-discover inspect /data/lake inventory.json \
   --path orders/ --name orders --as delta --out orders.yaml
 ```
 
-Everything outside the [supported subset](../reference/cli.md#delta-tables-unreleased) is `blocked`, never approximated.
+Everything outside the [supported subset](../reference/cli.md#delta-tables) is `blocked`, never approximated.
 
-For an Iceberg table (unreleased), confirm the current metadata file yourself and pass it relative to the table root; nothing picks the newest or largest name for you:
+For an Iceberg table, confirm the current metadata file yourself and pass it relative to the table root; nothing picks the newest or largest name for you:
 
 ```sh
 lake-discover inspect /data/lake inventory.json \
@@ -62,9 +62,9 @@ lake-discover inspect /data/lake inventory.json \
   --metadata-path metadata/00002-1f0c….metadata.json --out orders.yaml
 ```
 
-The finding names the table uuid, the confirmed metadata file and the snapshot it holds. A missing or unreadable metadata file, manifest list or manifest is `incomplete`; a delete file, a moved table or an unsupported transform is `blocked`. See the [supported subset](../reference/cli.md#iceberg-tables-unreleased).
+The finding names the table uuid, the confirmed metadata file and the snapshot it holds. A missing or unreadable metadata file, manifest list or manifest is `incomplete`; a delete file, a moved table or an unsupported transform is `blocked`. See the [supported subset](../reference/cli.md#iceberg-tables).
 
-For a DuckLake table (unreleased), there is no inventory: the catalog is the source. Search it for the table, then bind it by schema and table name. A private copy of the catalog is opened read-only by the `ducklake` extra, without the DuckLake extension; the catalog itself, nothing below the lake and no data file is written or read:
+For a DuckLake table, there is no inventory: the catalog is the source. Search it for the table, then bind it by schema and table name. The `ducklake` extra reads the catalog into a private copy and opens that copy read-only, without the DuckLake extension. It does not modify the source catalog or read data files:
 
 ```sh
 lake-discover find /lake --format ducklake --catalog /lake/lake.ducklake --name orders
@@ -72,7 +72,7 @@ lake-discover inspect /lake --as ducklake --catalog /lake/lake.ducklake \
   --schema main --table orders --name orders --out orders.yaml
 ```
 
-The finding names the schema, the table, the table id and the snapshot the catalog was read at; only the files that are part of that snapshot are bound. A catalog that is not a DuckLake 1.x catalog, a table with deletes or inlined data, or a data path outside the lake is `blocked`; a catalog another process holds, or that changed during the read, is `incomplete`. See the [supported subset](../reference/cli.md#ducklake-tables-unreleased).
+The finding names the schema, the table, the table id and the snapshot the catalog was read at; only the files that are part of that snapshot are bound. A catalog that is not a DuckLake 1.x catalog, a table with deletes or inlined data, or a data path outside the lake is `blocked`; a catalog another process holds, or that changed during the read, is `incomplete`. See the [supported subset](../reference/cli.md#ducklake-tables).
 
 ## Export verified findings
 

@@ -128,32 +128,32 @@ Invalid arguments, documents, selections, or export conflicts raise `ValueError`
 
 For option meanings, valid names, roots and budgets, see the [CLI reference](cli.md). Python uses `deadline_s` and `call_timeout_s` in place of the CLI's `--deadline` and `--call-timeout`. The [document reference](documents.md) describes returned dictionaries.
 
-## Azure (unreleased)
+## Azure
 
 `scan`, `find` and `inspect` accept `account="NAME"` and `auth="azure-default"` for an `az://container/prefix/` root (the optional extra `azure`; `ImportError` without it). Both are required together and are rejected for any other root; `profile`, `region` and key arguments and `endpoint_url`/`allow_http` are rejected for `az://`. The returned root is `az://account/container/prefix/` with `connection["store"] == "az"`. Tokens come from `DefaultAzureCredential` and are never part of a document.
 
-## OneLake (unreleased)
+## OneLake
 
 `scan`, `find` and `inspect` accept `onelake://workspace-id/item-id/Files/prefix/` with `auth="azure-default"` (extra `azure`); `account`, `profile`, `region`, key arguments, `endpoint_url` and `allow_http` are rejected for it. Results carry `connection["store"] == "onelake"` and no endpoint.
 
-## Explicit Parquet groups (unreleased)
+## Explicit Parquet groups
 
 `await inspect(root, inventory, path="finance/", name="finance", as_format="parquet-group")` checks all direct Parquet files in the selected flat group. `as_format="pydala"` accepts a flat group or Hive layout and excludes only `_metadata`, `_common_metadata`, and `_file_metadata` at the dataset root; it never opens or deserializes those sidecars. Other files and table markers block verification. Without an explicit mode, the existing single-file and strict Hive behavior remains.
 
 These modes produce a version 2 finding with exact sorted file paths and a Parquet root binding. An optional `max_metadata_bytes` defaults to 64 MiB; these modes read no metadata objects. `export_ossie` validates v1 and v2 findings offline and emits logical names, not an executable physical binding.
 
-## Delta tables (unreleased)
+## Delta tables
 
-`await inspect(root, inventory, path="orders/", name="orders", as_format="delta")` binds the current state of a Delta table from its log alone: classic checkpoints and the contiguous commits above them, or every commit from 0, under the cumulative `max_metadata_bytes` (default 64 MiB, checked before any log object is fetched). It is the same selection as `--as delta`; the [CLI reference](cli.md#delta-tables-unreleased) lists the supported subset and [documents](documents.md#delta-tables-version-2-unreleased) the version 2 finding with its `table_id` and `version` binding. Data files are never opened. The `parquet` extra is required (`ImportError` before any storage access).
+`await inspect(root, inventory, path="orders/", name="orders", as_format="delta")` binds the current state of a Delta table from its log alone: classic checkpoints and the contiguous commits above them, or every commit from 0, under the cumulative `max_metadata_bytes` (default 64 MiB, checked before any log object is fetched). It is the same selection as `--as delta`; the [CLI reference](cli.md#delta-tables) lists the supported subset and [documents](documents.md#delta-tables-version-2) the version 2 finding with its `table_id` and `version` binding. Data files are never opened. The `parquet` extra is required (`ImportError` before any storage access).
 
-## Iceberg tables (unreleased)
+## Iceberg tables
 
-`await inspect(root, inventory, path="orders/", name="orders", as_format="iceberg", metadata_path="metadata/00002-….metadata.json")` binds the snapshot that the confirmed metadata file names: the caller gives the file relative to the table root, and only it, the snapshot's manifest list and that list's manifests are read, each Avro object whole after a four-byte signature read, under the cumulative `max_metadata_bytes` (default 64 MiB, admitted per stage before the read). It is the same selection as `--as iceberg --metadata-path`; the [CLI reference](cli.md#iceberg-tables-unreleased) lists the supported subset and [documents](documents.md#iceberg-tables-version-2-unreleased) the version 2 finding with its `table_uuid`, `metadata_path` and `snapshot_id` binding. Data files are never opened. No optional extra is needed: the standard library decodes the JSON and Avro metadata. `metadata_path` is required for `as_format="iceberg"` and rejected for every other mode; both raise `ValueError` before any storage access.
+`await inspect(root, inventory, path="orders/", name="orders", as_format="iceberg", metadata_path="metadata/00002-….metadata.json")` binds the snapshot that the confirmed metadata file names: the caller gives the file relative to the table root, and only it, the snapshot's manifest list and that list's manifests are read, each Avro object whole after a four-byte signature read, under the cumulative `max_metadata_bytes` (default 64 MiB, admitted per stage before the read). It is the same selection as `--as iceberg --metadata-path`; the [CLI reference](cli.md#iceberg-tables) lists the supported subset and [documents](documents.md#iceberg-tables-version-2) the version 2 finding with its `table_uuid`, `metadata_path` and `snapshot_id` binding. Data files are never opened. No optional extra is needed: the standard library decodes the JSON and Avro metadata. `metadata_path` is required for `as_format="iceberg"` and rejected for every other mode; both raise `ValueError` before any storage access.
 
-## DuckLake tables (unreleased)
+## DuckLake tables
 
-`await find(root, format="ducklake", catalog="/lake/lake.ducklake", name="orders")` reads the live tables of the newest snapshot of a local DuckLake catalog; the root is never listed and the matches carry `schema`, `table` and the table's data directory as `path`. `await inspect(root, None, name="orders", as_format="ducklake", catalog="/lake/lake.ducklake", schema="main", table="orders")` binds that table: `inventory` is `None`, `path` is derived, and `catalog`, `schema` and `table` are refused for every other mode (as are `inventory` and `path` for this one); all raise `ValueError` before anything is touched. The source is observed before the copy and after the read and its size must fit `max_metadata_bytes` (default 64 MiB) before anything is read; only a verified private copy of it is opened read-only by the `ducklake` extra, in one transaction. It is the same selection as `--as ducklake`; the [CLI reference](cli.md#ducklake-tables-unreleased) lists the supported subset and [documents](documents.md#ducklake-tables-version-2-unreleased) the version 2 finding with its `schema`, `table`, `table_id` and `snapshot_id` binding. Data files are never opened. The root must be local.
+`await find(root, format="ducklake", catalog="/lake/lake.ducklake", name="orders")` reads the live tables of the newest snapshot of a local DuckLake catalog; the root is never listed and the matches carry `schema`, `table` and the table's data directory as `path`. `await inspect(root, None, name="orders", as_format="ducklake", catalog="/lake/lake.ducklake", schema="main", table="orders")` binds that table: `inventory` is `None`, `path` is derived, and `catalog`, `schema` and `table` are refused for every other mode (as are `inventory` and `path` for this one); all raise `ValueError` before anything is touched. The source is observed before the copy and after the read and its size must fit `max_metadata_bytes` (default 64 MiB) before anything is read; only a verified private copy of it is opened read-only by the `ducklake` extra, in one transaction. It is the same selection as `--as ducklake`; the [CLI reference](cli.md#ducklake-tables) lists the supported subset and [documents](documents.md#ducklake-tables-version-2) the version 2 finding with its `schema`, `table`, `table_id` and `snapshot_id` binding. Data files are never opened. The root must be local.
 
-## Google Cloud Storage (unreleased)
+## Google Cloud Storage
 
 `scan`, `find` and `inspect` accept `gs://bucket/prefix/` with `auth="gcp-adc"` (extra `gcs`; `ImportError` without it); `account`, `profile`, `region`, key arguments, `endpoint_url` and `allow_http` are rejected for it. Results carry `connection["store"] == "gs"` and no endpoint.

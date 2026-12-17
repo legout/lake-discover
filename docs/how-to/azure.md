@@ -1,12 +1,12 @@
-# Connect to Azure Blob Storage (unreleased)
+# Connect to Azure Blob Storage
 
-!!! warning "Not in PyPI 0.2.0"
-    This is in the repository only. It was verified only against a synthetic loopback endpoint injected by the tests, not a live Azure account.
+!!! note "Testing scope"
+    Verified only against a synthetic loopback endpoint injected by the tests, not a live Azure account.
 
 Azure Blob Storage and ADLS Gen2 (through its Blob access) are read with the `azure` extra and the signed-in identity `DefaultAzureCredential` finds. Storage-account keys, SAS tokens and anonymous access are not supported, and the tool never lists your accounts.
 
 ```sh
-uv sync --extra azure --extra parquet
+uv tool install "lake-discover[azure,parquet]==0.3.0"
 lake-discover find az://container/warehouse/ --account myaccount --auth azure-default \
   --format parquet --inventory-out inventory.json
 lake-discover inspect az://container/warehouse/ inventory.json --account myaccount --auth azure-default \

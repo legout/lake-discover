@@ -1,12 +1,12 @@
-# Connect to Google Cloud Storage (unreleased)
+# Connect to Google Cloud Storage
 
-!!! warning "Not in PyPI 0.2.0"
-    This is in the repository only. It is verified only against synthetic loopback tests; no live Google Cloud project was used.
+!!! note "Testing scope"
+    Verified only against synthetic loopback tests; no live Google Cloud project was used.
 
 A bucket is read with the `gcs` extra and the application default credentials `google-auth` finds (for example after `gcloud auth application-default login`, or a service account named in `GOOGLE_APPLICATION_CREDENTIALS`). The requested scope is read-only. HMAC keys, key files as arguments and anonymous access are not supported.
 
 ```sh
-uv sync --extra gcs --extra parquet
+uv tool install "lake-discover[gcs,parquet]==0.3.0"
 lake-discover find gs://my-bucket/warehouse/ --auth gcp-adc \
   --format parquet --inventory-out inventory.json
 lake-discover inspect gs://my-bucket/warehouse/ inventory.json --auth gcp-adc \

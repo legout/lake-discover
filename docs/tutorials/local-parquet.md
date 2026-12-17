@@ -7,7 +7,7 @@ In this tutorial you will create a small Parquet file, discover it, inspect its 
 In a shell with [uv](https://docs.astral.sh/uv/), install the CLI from PyPI with the Parquet extra (Python 3.12+):
 
 ```sh
-uv tool install "lake-discover[parquet]==0.2.0"
+uv tool install "lake-discover[parquet]==0.3.0"
 ```
 
 If you already installed all extras, skip this command. The sample generator below runs in a separate environment.
