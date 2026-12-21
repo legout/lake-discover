@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        # the minimum and the newest stable Python whose
+        # dependency wheels all exist
+        python: ['3.12', '3.14']
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # astral-sh/setup-uv v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f5c7e951
+        with:
+          version: '0.13.16'
+      # the 129 loopback tests skip here: they need the
+      # macOS sandbox (tests/sandbox.sh)
+      - name: Test
+        run: >-
+          uv run --locked --all-extras
+          --python ${{ matrix.python }} pytest -q
