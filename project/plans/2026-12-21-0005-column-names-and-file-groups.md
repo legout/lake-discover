@@ -25,6 +25,8 @@ Jeder Schritt setzt den Nachweis des vorherigen voraus. Ein Verantwortlicher je 
 
 **Grenzen:** Partitionsschlüssel und Typabbildung unverändert; keine Typweitung.
 
+**Nachweis (21.12.2026):** Umgesetzt in `9332e53`. `tests/test_column_names.py` prüft N4 über Datei, Export und CLI, die Ablehnung bei Kennungskollision und signiertem Namen sowie die drei Tabellenprüfer; die bisherigen Gegenproben in `test_repair.py` und `test_inspect.py` folgen der neuen Regel. Suite unter `tests/sandbox.sh`: 329 bestanden. Nicht gepusht.
+
 ### M18 · Familien im Inventar (G1, G2, G6)
 
 **Ergebnis:** Der Scan führt Familienmitglieder nicht mehr als Einzeldateien, nennt die Familien im `evidence` und markiert reine Gruppen mit `format: parquet`.
