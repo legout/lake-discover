@@ -1,6 +1,6 @@
 # 0005 · Spaltennamen und Dateigruppen
 
-Planrevision 1 zu [Spezifikation 0005, Revision 4](../specs/2026-12-21-0005-column-names-and-file-groups.md), zur Planung freigegeben am 21.12.2026 („ok. freigabe“). Die Kriterien dort sind maßgeblich; dieser Plan ändert sie nicht. Planentwurf, keine Ausführungsfreigabe.
+Planrevision 1 zu [Spezifikation 0005, Revision 4](../specs/2026-12-21-0005-column-names-and-file-groups.md), zur Planung freigegeben am 21.12.2026 („ok. freigabe“). Die Kriterien dort sind maßgeblich; dieser Plan ändert sie nicht. **Als Plan angenommen am 21.12.2026; die Ausführung von M17 bis M20 ist mit demselben „ja“ („ja. angenommen und push“) freigegeben.** Commit, Push und Release bleiben eigene Schritte.
 
 ## Ausgangspunkt
 
@@ -73,4 +73,4 @@ Kleine synthetische Dateien mit verschiedenen Schemata; erwartete Werte aus der 
 - Verhalten: Quelle ist Spezifikation 0005, Revision 4.
 - Unsicherheit: keine offene; die drei Festlegungen des Entwurfs sind mitfreigegeben.
 
-Planning Contract v1, Katalogrevision unbekannt. Planentwurf, keine Ausführungsfreigabe.
+Planning Contract v1, Katalogrevision unbekannt. Plan angenommen; Ausführung freigegeben, ein Schritt nach dem Nachweis des vorherigen.
