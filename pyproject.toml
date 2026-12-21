@@ -1,6 +1,6 @@
 [project]
 name = "lake-discover"
-version = "0.3.0"
+version = "0.3.1"
 license = "MIT"
 license-files = ["LICENSE"]
 description = "Read-only dataset discovery for object storage and local files"

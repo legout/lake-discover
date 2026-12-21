@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.1 - 2026-12-21
+
+- Fixed the inspection of Parquet files whose integer columns carry the `INTEGER` annotation, as DuckDB and Spark write them. Such a column was blocked with `schema conflict: column … has type INT64 INT, which has no Ossie datatype` although the documentation promised `INTEGER → Integer`: the annotation was read under a key the decoder did not know. Annotated integers now map to Integer as documented, signed or unsigned, 8 to 64 bits wide within their physical type. Unannotated columns, strings, decimals, dates, times and timestamps were and are unaffected. Found during the first live validation against a real S3 lake; a DuckDB-written file is now part of the tests.
+
 ## 0.3.0 - 2026-12-17
 
 - Added Azure Blob Storage and ADLS Gen2 (through its Blob access) as read-only roots: `az://container[/prefix]` with `--account NAME --auth azure-default` (Python `account=`, `auth="azure-default"`) needs the new `azure` extra and uses the bearer token `DefaultAzureCredential` finds. Storage-account keys, SAS tokens and anonymous access are not supported and no account is ever discovered. The token goes only to `https://ACCOUNT.blob.core.windows.net`: `--endpoint-url`, `--allow-http`, `--profile`, `--region` and key options are refused before any credential is resolved, as are `AZURE_*` environment variables that would redirect the endpoint or replace the credential. Only list and byte-range reads are sent; documents record the canonical root `az://account/container/prefix/` with `connection.store` `az`. Verified only against a synthetic loopback endpoint; live Azure is not tested.
