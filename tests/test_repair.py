@@ -497,15 +497,16 @@ def test_invalid_endpoint_ports_and_ipv6_literals_do_not_echo_the_argument(tmp_p
     assert code.value.code == 2 and "PORTSECRET" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("column", ["amount-usd", "9amount", "a b", "amount.parquet"])
-def test_a_column_outside_the_identifier_alphabet_never_verifies(tmp_path, column):
+@pytest.mark.parametrize("column, identifier", [("amount-usd", "amount_usd"), ("9amount", "c9amount"), ("a b", "a_b"), ("amount.parquet", "amount_parquet")])
+def test_a_column_outside_the_identifier_alphabet_is_kept_and_derived(tmp_path, column, identifier):
+    """Spec 0005 N1 and N2: the finding keeps the Parquet name; only the Ossie identifier is derived."""
     root = tmp_path / "lake"
     root.mkdir()
     pq.write_table(pa.Table.from_pylist([{column: decimal.Decimal("10.00")}], schema=pa.schema([pa.field(column, pa.decimal128(12, 2), nullable=False)])), root / "lake.parquet")
     inv = asyncio.run(scan(str(root)))
     finding = asyncio.run(inspect(str(root), inv, path="lake.parquet", name="x"))
-    assert finding["status"] == "blocked" and finding["files"] == finding["fields"] == []
-    assert "not a valid field name" in finding["reason"] and column not in finding["reason"]  # the name itself is withheld
+    assert finding["status"] == "verified" and [f["name"] for f in finding["fields"]] == [column]
+    assert lake_discover.export_ossie([finding], model="m")["datasets"][0]["fields"][0]["name"] == identifier
 
 
 def test_decimal_precision_follows_the_physical_capacity(tmp_path):
@@ -644,4 +645,4 @@ def test_names_outside_the_alphabet_are_withheld_from_blocked_reasons(tmp_path, 
         finding = json.loads(captured.out)
         assert finding["status"] == status and finding["files"] == finding["fields"] == []
         assert "SECRET123" not in captured.out + captured.err and "https://" not in captured.out
-        assert "not a valid field name" in finding["reason"] or "not safely representable" in finding["reason"]
+        assert "signature" in finding["reason"] or "not safely representable" in finding["reason"]

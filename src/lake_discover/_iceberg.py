@@ -17,7 +17,14 @@ import struct
 import zlib
 from typing import Any
 
-from lake_discover._store import CONTROL, GUID, NAME, PLAIN_NAME, SIGNED_NAME, safe_path
+from lake_discover._store import (
+    CONTROL,
+    GUID,
+    PLAIN_NAME,
+    SIGNED_NAME,
+    safe_path,
+    unbindable_name,
+)
 from lake_discover.documents import _pairs
 
 AVRO_MAGIC = b"Obj\x01"
@@ -343,10 +350,10 @@ def _fields(schema: Any) -> tuple[list[dict[str, Any]], dict[int, str]]:
         if not isinstance(f, dict) or set(f) - FIELD_KEYS:
             raise Unsupported("schema conflict: a column has unknown properties")
         name, kind, required, column_id = f.get("name"), f.get("type"), f.get("required"), f.get("id")
-        if not isinstance(name, str) or not NAME.fullmatch(name):
-            raise Unsupported("schema conflict: a column name is not a valid Ossie field name")
+        if not isinstance(name, str) or unbindable_name(name):
+            raise Unsupported("schema conflict: a column name is empty, too long, carries control characters or a signature")
         if name.lower() in seen:
-            raise Unsupported(f"schema conflict: duplicate column {name!r}")
+            raise Unsupported(f"schema conflict: duplicate column {shown(name)}")
         seen.add(name.lower())
         if type(column_id) is not int or column_id <= 0 or column_id in columns:
             raise Unsupported(f"schema conflict: the column id of {name!r} is not a unique positive integer")

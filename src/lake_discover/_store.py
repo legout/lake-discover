@@ -48,6 +48,20 @@ SIGNED_NAME = re.compile(
     r"|Key-Pair-Id|Policy|sv|se|sp|sr|st|sks|ske|spr)=",  # or one inside a query string
     re.I,
 )
+
+
+def unbindable_name(name: object) -> str | None:
+    """Why a column name cannot enter a finding (spec 0005 N1), or None: any text of at most 1024 characters
+    without control characters and without a signature is kept as written."""
+    if not isinstance(name, str) or not name:
+        return "is not non-empty text"
+    if len(name) > 1024 or CONTROL.search(name):
+        return "has more than 1024 characters or carries control characters"
+    if SIGNED_NAME.search(name):
+        return "carries a signature and is withheld"
+    return None
+
+
 CREDENTIAL_ENV = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
 REGION = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")  # a region name such as eu-west-1: never a URL, a path or a secret
 # object_store reads these from the environment; AWS_ENDPOINT_URL_S3 even beats an explicit endpoint.

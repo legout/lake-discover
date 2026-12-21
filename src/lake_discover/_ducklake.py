@@ -43,6 +43,7 @@ from lake_discover._store import (
     _local_root,
     plan_root,
     safe_path,
+    unbindable_name,
     validate_budget,
 )
 
@@ -323,10 +324,10 @@ def columns(rows: list[tuple[Any, ...]], snapshot: int) -> list[dict[str, Any]]:
             raise Unsupported("schema conflict: a column id or column order is not a unique integer")
         ids.add(column_id)
         orders.add(order)
-        if not isinstance(name, str) or not NAME.fullmatch(name):
-            raise Unsupported("schema conflict: a column name is not a valid Ossie field name")
+        if not isinstance(name, str) or unbindable_name(name):
+            raise Unsupported("schema conflict: a column name is empty, too long, carries control characters or a signature")
         if name.lower() in names:
-            raise Unsupported(f"schema conflict: duplicate column {name!r}")
+            raise Unsupported(f"schema conflict: duplicate column {shown(name)}")
         names.add(name.lower())
         if not isinstance(kind, str) or type(nullable) is not bool:
             raise Unsupported("schema conflict: a column has no plain type or nulls flag")

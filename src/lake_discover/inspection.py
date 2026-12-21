@@ -35,6 +35,7 @@ from lake_discover._store import (
     ranged,
     representable,
     safe_path,
+    unbindable_name,
     validate_budget,
 )
 from lake_discover.documents import _pairs, exact_keys, expect, string_list
@@ -177,13 +178,14 @@ def _decoder() -> Callable[[bytes, list[str]], list[dict[str, Any]]]:
         seen = {k.lower() for k in partition_keys}
         for i in range(len(schema)):
             c = schema.column(i)
-            plain = repr(c.name) if NAME.fullmatch(c.name) else f"column {i + 1} (name outside the identifier alphabet)"
+            plain = repr(c.name) if PLAIN_NAME.fullmatch(c.name) else f"column {i + 1}"  # only a plain name reaches a reason
             if c.name != c.path:
                 raise _Halt("blocked", f"schema conflict: nested {plain}")
             if c.max_repetition_level > 0:
                 raise _Halt("blocked", f"schema conflict: repeated {plain}")
-            if not NAME.fullmatch(c.name):
-                raise _Halt("blocked", f"name conflict: column {i + 1} is not a valid field name: outside [A-Za-z_][A-Za-z0-9_]{{0,127}}")
+            problem = unbindable_name(c.name)
+            if problem:
+                raise _Halt("blocked", f"name conflict: column {i + 1} {problem}")
             if c.name.lower() in seen:
                 raise _Halt("blocked", f"name conflict: column {plain} collides with another column or a partition key")
             seen.add(c.name.lower())
@@ -849,8 +851,8 @@ def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str) -> N
         physical, datatype = expect(f, "physical", str), expect(f, "datatype", str)
         logical = expect(f, "logical", str, none=True)
         expect(f, "nullable", bool)
-        if not NAME.fullmatch(column) or column.lower() in names or (kind not in TABLES and column.lower() in {k.lower() for k in keys}):
-            raise ValueError("field names must be valid and unique, and must not repeat a partition key")  # a table's partition columns are table columns
+        if unbindable_name(column) is not None or column.lower() in names or (kind not in TABLES and column.lower() in {k.lower() for k in keys}):
+            raise ValueError("field names must be text without control characters or a signature, be unique and not repeat a partition key")  # a table's partition columns are table columns
         names.add(column.lower())
         if kind in TABLES:
             if logical is not None or TABLE_TYPES[kind].map_datatype(physical) != datatype:

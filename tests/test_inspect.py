@@ -337,7 +337,7 @@ def test_type_mapping_rules_and_finding_validation():
     }
     validate_finding(verified)
     validate_finding(verified | {"fields": [EXPECTED_FIELD | {"logical": "DECIMAL(12,3)"}]})  # another decimal is still Decimal
-    for tamper in ({"datatype": "Integer"}, {"logical": None}, {"nullable": 1}, {"name": "9x"}, {"extra": 1}):
+    for tamper in ({"datatype": "Integer"}, {"logical": None}, {"nullable": 1}, {"name": ""}, {"extra": 1}):
         with pytest.raises(ValueError):
             validate_finding(verified | {"fields": [EXPECTED_FIELD | tamper]})
     with pytest.raises(ValueError):
