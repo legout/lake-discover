@@ -12,3 +12,9 @@ site/
 credentials/
 .local/
 .DS_Store
+
+# Local working documents stay on this machine; specs, plans and ADRs are published
+.pi/
+HANDOFF.md
+START_PROMPT.md
+project/research/
