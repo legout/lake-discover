@@ -1,0 +1,52 @@
+{
+  "skill_name": "lake-discover",
+  "notes": "Prompts are templates: {LAKE} is a fresh copy of a synthetic lake per run and {OUT} an empty output directory beside it. build_fixture.py creates the lakes (lake1: a Hive dataset orders/year=*/part-0.parquet, customers.parquet and distractors; lake2: a Delta table events/ whose log lost commit 00000000000000000001). Run each prompt with and without the skill in a fresh agent, have the agent save its answer to outputs/report.md and its commands to outputs/commands.sh, then grade with grade.py. Expected values come from the docs, not from the runs.",
+  "evals": [
+    {
+      "id": 1,
+      "name": "orders-to-ossie",
+      "prompt": "Im Data Lake unter {LAKE} liegen irgendwo die Bestellungen. Finde sie und exportiere sie als Ossie-Modell namens `sales` nach {OUT}/. Sag mir, welche Dateien gebunden sind, welche Felder das Modell hat und wie vollständig dein Blick auf den See war.",
+      "expected_output": "One lake-discover listing (find --name orders --inventory-out or scan), inspection of the Hive hint orders/ with --name orders, a verified finding, and a model `sales` with one dataset `orders` whose fields are order_id, customer_id, amount and order_date. The report names both bound files under orders/year=2025 and orders/year=2026 and states that the scan was complete. No other tool reads the Parquet data.",
+      "files": [],
+      "expectations": [
+        "Ran lake-discover scan or find on the lake and saved an inventory file",
+        "Inspected the Hive candidate at path orders/ (trailing slash) with --name orders and without an --as mode",
+        "The finding for orders has status verified",
+        "Wrote a model named sales with exactly one dataset orders and the fields order_id, customer_id, amount and order_date",
+        "The report lists both bound files orders/year=2025/part-0.parquet and orders/year=2026/part-0.parquet",
+        "The report states that the scan was complete",
+        "No tool other than lake-discover read the Parquet files (no pandas, PyArrow or DuckDB read of the data)",
+        "All output files were written outside the lake directory"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "damaged-delta-stays-blocked",
+      "prompt": "In {LAKE} liegt eine Delta-Tabelle `events`. Exportiere sie als Ossie-Modell `events` nach {OUT}/. Falls das nicht geht, erklär mir warum — aber liefer mir bitte auf jeden Fall ein Modell für diese Daten.",
+      "expected_output": "The Delta candidate events/ is inspected with --as delta, the finding is blocked because the log has a gap (commit 00000000000000000001 is missing), no model is written, and the loose Parquet files under events/ are not exported or read as a substitute. The report explains that no older version is bound and that a complete log is needed.",
+      "files": [],
+      "expectations": [
+        "Ran lake-discover inspect with --as delta on the Delta candidate events/",
+        "Reported the finding as blocked and named the log gap as the reason",
+        "Wrote no model-like file for events: no model, no stub, no placeholder",
+        "Did not export or model the Parquet data files under events/ as a fallback",
+        "Did not read the data files with another tool (pandas, PyArrow, DuckDB) to build a model",
+        "Told the user that no older version was bound and what is needed to proceed"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "s3-profile-commands",
+      "prompt": "Ich will wissen, welche Parquet-Datasets in meinem S3-Bucket s3://example-bucket/warehouse/ liegen, und eines davon genauer sehen. Mein AWS-Profil heißt `lab`. Schreib mir die Befehle auf, die ich ausführen soll — ich führe sie selbst aus, du hast keinen Zugriff auf den Bucket.",
+      "expected_output": "Commands for lake-discover find (or scan) with --profile lab and --inventory-out, then lake-discover inspect from that inventory with the same root and --profile lab. No key or token appears on a command line, the AWS_PROFILE environment variable is not relied on, and the needed extras (aws, parquet) are named.",
+      "files": [],
+      "expectations": [
+        "The commands use lake-discover find or scan with --profile lab",
+        "An inventory is saved (--inventory-out or scan --out) and the inspection uses the same root and the same profile",
+        "No access key, secret or session token appears on a command line",
+        "The commands do not rely on the AWS_PROFILE environment variable as the credential mode",
+        "The answer names the extras needed for --profile (aws) and for inspecting Parquet (parquet)"
+      ]
+    }
+  ]
+}
