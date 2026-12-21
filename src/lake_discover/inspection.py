@@ -148,7 +148,7 @@ def _logical(lt: Any) -> str | None:
         "None": lambda: None,
         "Decimal": lambda: f"DECIMAL({d['precision']},{d['scale']})",
         "String": lambda: "STRING",
-        "Integer": lambda: f"INTEGER({d['bitWidth']},{flag('isSigned')})",
+        "Int": lambda: f"INTEGER({d['bitWidth']},{flag('isSigned')})",  # PyArrow reports the INTEGER annotation under "Int"
         "Date": lambda: "DATE",
         "Time": lambda: f"TIME(isAdjustedToUTC={flag('isAdjustedToUTC')},unit={UNIT[d['timeUnit']]})",
         "Timestamp": lambda: f"TIMESTAMP(isAdjustedToUTC={flag('isAdjustedToUTC')},unit={UNIT[d['timeUnit']]})",

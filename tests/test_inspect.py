@@ -346,3 +346,19 @@ def test_type_mapping_rules_and_finding_validation():
         validate_finding(verified | {"status": "blocked", "reason": "x"})  # a binding under a negative status
     with pytest.raises(ValueError):
         validate_finding(verified | {"status": "incomplete", "reason": None})
+
+
+def test_integer_annotations_from_other_writers_map_to_integer(tmp_path):
+    """DuckDB and Spark annotate integers; PyArrow reports that annotation under the key "Int", not "Integer"."""
+    import duckdb
+
+    root = tmp_path / "lake"
+    root.mkdir()
+    duckdb.sql(f"COPY (SELECT 1::BIGINT AS orderNumber, 2::INTEGER AS id) TO '{root / 'duck.parquet'}' (FORMAT PARQUET)")
+    inv = asyncio.run(inventory.scan(str(root)))
+    finding = asyncio.run(inspect(str(root), inv, path="duck.parquet", name="duck"))
+    assert finding["status"] == "verified", finding["reason"]
+    assert [(f["name"], f["physical"], f["logical"], f["datatype"]) for f in finding["fields"]] == [
+        ("orderNumber", "INT64", "INTEGER(64,true)", "Integer"),
+        ("id", "INT32", "INTEGER(32,true)", "Integer"),
+    ]
