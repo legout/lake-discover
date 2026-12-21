@@ -4,7 +4,7 @@ Find dataset boundaries, inspect metadata and draft an Apache Ossie model with t
 
 ## What is supported?
 
-Version 0.3.0 supports local, S3-compatible, Azure Blob, OneLake and Google Cloud Storage roots. It inspects Parquet and Hive layouts, explicit Parquet groups, PyDala2 layouts, and supported subsets of Delta Lake, Iceberg and DuckLake.
+Version 0.3.1 supports local, S3-compatible, Azure Blob, OneLake and Google Cloud Storage roots. It inspects Parquet and Hive layouts, explicit Parquet groups, PyDala2 layouts, and supported subsets of Delta Lake, Iceberg and DuckLake.
 
 Cloud backends have been exercised with synthetic endpoints, not live services. DuckLake has been tested with synthetic catalogs, not catalogs created by the extension. See the support matrix for details.
 
@@ -15,7 +15,7 @@ Cloud backends have been exercised with synthetic endpoints, not live services. 
 Use Python 3.12+ and [uv](https://docs.astral.sh/uv/). For the CLI with all extras:
 
 ```sh
-uv tool install "lake-discover[parquet,aws,azure,gcs,ducklake,rich]==0.3.0"
+uv tool install "lake-discover[parquet,aws,azure,gcs,ducklake,rich]==0.3.1"
 lake-discover --version
 ```
 
@@ -37,6 +37,6 @@ Replace the example bucket and profile with your own. The name filter limits res
 
 ## Scope
 
-In lake-discover 0.3.0, use `scan` or `find --inventory-out` to save a version 1 inventory. Pass the inventory to `inspect`, then pass verified findings to `export ossie`. Local files and synthetic loopback storage have been exercised; live cloud services have not. See [the limits](explanation/discovery.md#scope-and-limits).
+In lake-discover 0.3.1, use `scan` or `find --inventory-out` to save a version 1 inventory. Pass the inventory to `inspect`, then pass verified findings to `export ossie`. Local files and synthetic loopback storage have been exercised; live cloud services have not. See [the limits](explanation/discovery.md#scope-and-limits).
 
 Inventories and findings can contain real paths and names. Do not publish them or credentials.

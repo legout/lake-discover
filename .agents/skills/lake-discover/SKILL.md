@@ -10,10 +10,10 @@ description: Discover datasets in a data lake and draft Apache Ossie models from
 ## 1. Check the tool
 
 ```sh
-lake-discover --version    # 0.3.0 or newer
+lake-discover --version    # 0.3.1 or newer
 ```
 
-Missing: `uv tool install "lake-discover[parquet,aws,azure,rich]==0.3.0"` (Python 3.12+; add `gcs` for `gs://` roots and `ducklake` for DuckLake catalogs). The extras matter per command: `parquet` for Parquet and Delta inspection, `aws` for `--profile` and `--auth aws-chain`, `azure` for `az://` and `onelake://`, `gcs` for `gs://`, `ducklake` for DuckLake. Iceberg inspection and `export` need none. Without the needed extra a command exits with code 1 and an installation hint. When you hand commands to someone who runs them themselves, name the extras those commands need.
+Missing: `uv tool install "lake-discover[parquet,aws,azure,rich]==0.3.1"` (Python 3.12+; add `gcs` for `gs://` roots and `ducklake` for DuckLake catalogs). The extras matter per command: `parquet` for Parquet and Delta inspection, `aws` for `--profile` and `--auth aws-chain`, `azure` for `az://` and `onelake://`, `gcs` for `gs://`, `ducklake` for DuckLake. Iceberg inspection and `export` need none. Without the needed extra a command exits with code 1 and an installation hint. When you hand commands to someone who runs them themselves, name the extras those commands need.
 
 ## 2. List once: `scan` or `find`
 

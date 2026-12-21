@@ -6,7 +6,7 @@
 A bucket is read with the `gcs` extra and the application default credentials `google-auth` finds (for example after `gcloud auth application-default login`, or a service account named in `GOOGLE_APPLICATION_CREDENTIALS`). The requested scope is read-only. HMAC keys, key files as arguments and anonymous access are not supported.
 
 ```sh
-uv tool install "lake-discover[gcs,parquet]==0.3.0"
+uv tool install "lake-discover[gcs,parquet]==0.3.1"
 lake-discover find gs://my-bucket/warehouse/ --auth gcp-adc \
   --format parquet --inventory-out inventory.json
 lake-discover inspect gs://my-bucket/warehouse/ inventory.json --auth gcp-adc \

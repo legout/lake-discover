@@ -1,6 +1,6 @@
 # Storage and table formats
 
-Version 0.3.0 supports the backends and format subsets below. Connecting to a storage location and verifying a dataset are separate operations: detecting a table does not by itself establish its active files.
+Version 0.3.1 supports the backends and format subsets below. Connecting to a storage location and verifying a dataset are separate operations: detecting a table does not by itself establish its active files.
 
 ## Storage backends
 

@@ -4,7 +4,7 @@ lake-discover finds dataset boundaries, inspects selected metadata and drafts Ap
 
 ## What it supports
 
-Version 0.3.0 works with local directories, S3-compatible storage, Azure Blob and ADLS Gen2 through Blob, Microsoft Fabric OneLake's Files area, and Google Cloud Storage. It inspects Parquet files, Hive layouts, explicit Parquet groups and PyDala2 layouts. It can also bind supported subsets of Delta Lake, Apache Iceberg and DuckLake tables.
+Version 0.3.1 works with local directories, S3-compatible storage, Azure Blob and ADLS Gen2 through Blob, Microsoft Fabric OneLake's Files area, and Google Cloud Storage. It inspects Parquet files, Hive layouts, explicit Parquet groups and PyDala2 layouts. It can also bind supported subsets of Delta Lake, Apache Iceberg and DuckLake tables.
 
 Support varies by format and backend. Cloud access has been tested with synthetic endpoints, not live services; DuckLake has been tested with synthetic catalogs, not catalogs created by the DuckLake extension. See the [storage and format support matrix](https://legout.github.io/lake-discover/reference/support/) for details and limitations.
 
@@ -13,7 +13,7 @@ Support varies by format and backend. Cloud access has been tested with syntheti
 With Python 3.12+ and [uv](https://docs.astral.sh/uv/), install the CLI with all extras:
 
 ```sh
-uv tool install "lake-discover[parquet,aws,azure,gcs,ducklake,rich]==0.3.0"
+uv tool install "lake-discover[parquet,aws,azure,gcs,ducklake,rich]==0.3.1"
 lake-discover --version
 ```
 

@@ -6,7 +6,7 @@
 OneLake's Files area is read with the `azure` extra and the identity `DefaultAzureCredential` finds. Use the workspace and item **GUIDs** from the Fabric item's URL, not their names. Any hexadecimal case works; documents record both ids in lowercase. `Files` and the prefix are case-sensitive.
 
 ```sh
-uv tool install "lake-discover[azure,parquet]==0.3.0"
+uv tool install "lake-discover[azure,parquet]==0.3.1"
 lake-discover find onelake://WORKSPACE-GUID/ITEM-GUID/Files/warehouse/ --auth azure-default \
   --format parquet --inventory-out inventory.json
 lake-discover inspect onelake://WORKSPACE-GUID/ITEM-GUID/Files/warehouse/ inventory.json --auth azure-default \

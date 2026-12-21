@@ -1,6 +1,6 @@
 # Documents and statuses
 
-The package release is **0.3.0**. Inventories and searches use schema version 1; inspection findings use version 1 or 2 depending on the selection. `scan` and `inspect` default to YAML; use `--format json` for JSON. `find` defaults to a table; use `--output json` or `--output yaml` for a search document. The Python API returns dictionaries. These artifacts may contain sensitive names and paths.
+The package release is **0.3.1**. Inventories and searches use schema version 1; inspection findings use version 1 or 2 depending on the selection. `scan` and `inspect` default to YAML; use `--format json` for JSON. `find` defaults to a table; use `--output json` or `--output yaml` for a search document. The Python API returns dictionaries. These artifacts may contain sensitive names and paths.
 
 ## Inventory
 
