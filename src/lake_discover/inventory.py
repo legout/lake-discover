@@ -491,8 +491,32 @@ def _candidate(c: dict[str, Any]) -> None:
         raise ValueError("http_status must be a 3-digit code")
 
 
+def direct_files(candidates: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """The ``file`` candidates by the group they lie directly in (``.`` for the root)."""
+    found: dict[str, list[dict[str, Any]]] = {}
+    for entry in candidates:
+        if entry["kind"] == "file":
+            parent, sep, _ = entry["path"].rpartition("/")
+            found.setdefault(parent + "/" if sep else ".", []).append(entry)
+    return found
+
+
+def pure_by_files(candidate: dict[str, Any], direct: list[dict[str, Any]]) -> bool:
+    """A group of an inventory without the marker (0.3.x) is pure when its own files say so: at least two, all
+    Parquet, and no other child."""
+    return candidate["kind"] == "file-group" and candidate["status"] == "candidate" and len(direct) >= 2 and len(direct) == candidate.get("children") and all(f["format"] == "parquet" for f in direct)
+
+
+def without_marker(inventory: dict[str, Any]) -> bool:
+    """Is this an inventory of 0.3.x, which has no ``format`` at a group and lists every file of it? An inventory
+    of this version marks every pure group, so a pure-looking group without the marker gives it away."""
+    direct = direct_files(inventory["candidates"])
+    return any(c["kind"] == "file-group" and "format" not in c and pure_by_files(c, direct.get(c["path"], [])) for c in inventory["candidates"])
+
+
 def select_candidate(inventory: dict[str, Any], path: str | None, as_format: str | None = None) -> dict[str, Any]:
-    """The one explicit selection (I1): a Parquet file candidate or a hive hint."""
+    """The one explicit selection (I1): a Parquet file candidate or a hive hint. ``parquet-group`` needs a group
+    with the marker, or any group of an inventory of 0.3.x, whose fresh listing then decides (G3)."""
     matches = [c for c in inventory["candidates"] if c["path"] == path] if isinstance(path, str) else []
     if len(matches) != 1 or not safe_path(cast(str, path), directory=matches[0]["kind"] != "file"):
         raise ValueError("selection path must name exactly one inventory candidate by its relative path")
@@ -500,7 +524,9 @@ def select_candidate(inventory: dict[str, Any], path: str | None, as_format: str
     allowed = (
         as_format is None and ((c["kind"] == "file" and c.get("format") == "parquet" and c["status"] == "candidate")
         or (c["kind"] == "hive" and c["status"] in ("candidate", "uncertain")))
-    ) or (as_format == "parquet-group" and c["kind"] == "file-group" and c["status"] == "candidate") or (
+    ) or (
+        as_format == "parquet-group" and c["kind"] == "file-group" and c["status"] == "candidate" and (c.get("format") == "parquet" or without_marker(inventory))
+    ) or (
         as_format == "pydala" and c["kind"] in ("hive", "file-group") and c["status"] in ("candidate", "uncertain")
     ) or (as_format == "delta" and c["kind"] in ("delta", "delta-marker") and c["status"] in ("candidate", "blocked")) or (
         as_format == "iceberg" and c["kind"] in ("iceberg", "iceberg-marker") and c["status"] in ("candidate", "uncertain")
@@ -578,19 +604,11 @@ def project(inventory: dict[str, Any], *, name: str | None = None, format: str |
     root_name = inventory["root"].rstrip("/").rsplit("/", 1)[-1]
     matches = []
     candidates = inventory["candidates"]
-    direct_files: dict[str, list[dict[str, Any]]] = {}
-    if format == "parquet":
-        for entry in candidates:
-            if entry["kind"] == "file":
-                parent, sep, _ = entry["path"].rpartition("/")
-                direct_files.setdefault(parent + "/" if sep else ".", []).append(entry)
+    direct = direct_files(candidates) if format == "parquet" else {}
     for c in candidates:
         kind = c["kind"]
-        direct = direct_files.get(c["path"], []) if kind == "file-group" and format == "parquet" else []
         # the marker decides; an inventory without it (0.3.x) is read through the individual files of a group
-        pure_group = kind == "file-group" and format == "parquet" and (c.get("format") == "parquet" or (
-            c["status"] == "candidate" and len(direct) >= 2 and len(direct) == c.get("children") and all(f["format"] == "parquet" for f in direct)
-        ))
+        pure_group = kind == "file-group" and format == "parquet" and (c.get("format") == "parquet" or pure_by_files(c, direct.get(c["path"], [])))
         if format is not None and not (kind in FORMAT_KINDS[format] or (kind == "file" and format == "parquet" and c["format"] == "parquet") or pure_group):
             continue
         if format is None and kind in CONTAINERS:

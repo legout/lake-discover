@@ -3,13 +3,16 @@
 The way from the root is listed again under the scan rules before anything is read; a
 marker or a changed layout blocks. Per selected file exactly three ranges are read
 (magic, trailer, declared footer); the optional decoder only ever sees those bytes.
-A Delta table (v2) comes from its log alone, an Iceberg table from the metadata file the
+A group of Parquet files (v2) is a dataset only when the footers read are compatible: the union of
+their columns, with the number of files that miss each; a selection by file name and a sample read
+fewer files than the folder holds. A Delta table (v2) comes from its log alone, an Iceberg table from the metadata file the
 caller confirmed, and a DuckLake table from a local catalog that is read read-only.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import fnmatch
 import json
 import re
 import struct
@@ -45,9 +48,12 @@ from lake_discover.inventory import (
     SIDECARS,
     TABLE_KINDS,
     _unwrap,
+    base_name,
     check_connection,
     check_root,
     classify,
+    is_parquet,
+    name_families,
     select_candidate,
     validate_inventory,
 )
@@ -61,6 +67,7 @@ FINDING_KEYS = (
     "status", "reason", "budget", "used", "partition_keys", "files", "fields",
 )
 FIELD_KEYS = ("name", "physical", "logical", "nullable", "datatype")
+MAX_SAMPLE = 1000
 UNIT = {"milliseconds": "MILLIS", "microseconds": "MICROS", "nanoseconds": "NANOS"}
 PLAIN = {"BOOLEAN": "Boolean", "INT32": "Integer", "INT64": "Integer", "FLOAT": "Float", "DOUBLE": "Float"}
 ANNOTATED = {"STRING": "String", "DECIMAL": "Decimal", "INTEGER": "Integer", "DATE": "Date", "TIME": "Time"}
@@ -638,11 +645,60 @@ def _name(rel: str) -> str:
     return rel.rpartition("/")[2]
 
 
-async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name: str, limits: dict[str, Any], decoder: Callable[..., Any] | None, as_format: str | None = None, metadata_path: str | None = None, catalog: Path | None = None, schema: str | None = None, table: str | None = None) -> dict[str, Any]:
+class _Union:
+    """G4: the columns of the footers read so far, compatible or not. The first hindering observation halts."""
+
+    def __init__(self) -> None:
+        self.first: dict[str, tuple[str, dict[str, Any]]] = {}  # column -> (first file that has it, its field)
+        self.present: dict[str, int] = {}
+        self.nullable: dict[str, set[bool]] = {}
+        self.lower: dict[str, str] = {}
+        self.shared: set[str] | None = None
+        self.read = 0
+
+    def add(self, file: str, fields: list[dict[str, Any]]) -> None:
+        names = {f["name"] for f in fields}
+        self.shared = names if self.shared is None else self.shared & names
+        if not self.shared:
+            raise _Halt("blocked", f"schema conflict: no shared column; the files read up to {shown(file)} have no column in common")
+        for f in fields:
+            name = f["name"]
+            if self.lower.setdefault(name.lower(), name) != name:
+                raise _Halt("blocked", f"name conflict: column {withheld(name)} differs only in case from a column of another file ({shown(file)})")
+            if name in self.first:
+                where, kept = self.first[name]
+                if (f["physical"], f["logical"]) != (kept["physical"], kept["logical"]):
+                    raise _Halt("blocked", f"schema conflict: column {withheld(name)} is {_type(kept)} in {shown(where)} and {_type(f)} in {shown(file)}")
+            else:
+                self.first[name] = (file, f)
+            self.present[name] = self.present.get(name, 0) + 1
+            self.nullable.setdefault(name, set()).add(f["nullable"])
+        self.read += 1
+
+    def fields(self) -> list[dict[str, Any]]:
+        """The union: the order of the first footer, then of first appearance; a missing column is nullable."""
+        out = []
+        for name, (_, f) in self.first.items():
+            missing = self.read - self.present[name]
+            out.append({**f, "nullable": True if missing or len(self.nullable[name]) > 1 else f["nullable"], "missing_in": missing})
+        return out
+
+
+def _type(field: dict[str, Any]) -> str:
+    return f"{field['physical']} {field['logical'] or 'without annotation'}"
+
+
+def _sample_indices(total: int, wanted: int) -> list[int]:
+    """The ``wanted`` files at floor(i*(total-1)/(wanted-1)): the first and the last included (G4)."""
+    return [i * (total - 1) // (wanted - 1) for i in range(wanted)]
+
+
+async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name: str, limits: dict[str, Any], decoder: Callable[..., Any] | None, as_format: str | None = None, metadata_path: str | None = None, catalog: Path | None = None, schema: str | None = None, table: str | None = None, pattern: str | None = None, sample: int | None = None) -> dict[str, Any]:
     """One selection: Parquet files, a Hive dataset or an explicit group through their footer ranges, a Delta
     table through its log alone (``decoder`` is then the checkpoint decoder instead of the footer decoder), an
     Iceberg table through the metadata file ``metadata_path`` confirms, or a DuckLake table through the local
-    catalog ``catalog`` names (no store is opened then; the data path is the catalog's, not a candidate's)."""
+    catalog ``catalog`` names (no store is opened then; the data path is the catalog's, not a candidate's).
+    A ``parquet-group`` takes the files whose name matches ``pattern`` and reads all of them or the ``sample``."""
     budget = Budget(limits["max_calls"], limits["deadline_s"], limits["call_timeout_s"])
     path: str = candidate["path"] if isinstance(candidate["path"], str) else "."
     finding: dict[str, Any] = {
@@ -658,6 +714,8 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
     keys: list[str] = []
     fields: list[dict[str, Any]] | None = None
     binding: dict[str, Any] | None = None
+    union = _Union()
+    selected = 0  # a parquet-group: the files of the selection; ``files`` are those read
     try:
         if as_format == "ducklake":
             paths, keys, fields, binding = await _catalog_table(spec, cast(Path, catalog), budget, limits, cast(str, schema), cast(str, table))
@@ -671,6 +729,9 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
             target = next((o for o in objs if o["name"] == path.rsplit("/", 1)[-1]), None)
             if target is None:
                 raise _Halt("incomplete", f"source missing: {shown(path)} is no longer listed in {shown(rel) or '.'}")
+            names = [o["name"] for o in objs]
+            if classify(names, dirs)[0] == "file-group" and len(names) >= 2 and all(is_parquet(n) for n in names) and base_name(target["name"]) in {b for b, _, _ in name_families(names)}:
+                raise _Halt("blocked", f"member of a name family: {withheld(target['name'])} is one of several files with the same base name; select the group with --as parquet-group (G1)")
             files, keys = [(path, target)], []
             emit("files", total=1, calls=budget.calls)
         else:
@@ -682,9 +743,23 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
                 raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: the selected {candidate['kind']} is now {now}")
             if as_format and (as_format == "parquet-group" or (as_format == "pydala" and not dirs)):
                 data = [o for o in objs if not (as_format == "pydala" and o["name"] in SIDECARS)]
-                if dirs or len(data) < 2 or any(not o["name"].lower().endswith(".parquet") for o in data):
-                    raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: a group needs at least two direct Parquet files and no other entries")
+                where = shown(rel) or "."
+                if as_format == "parquet-group":
+                    foreign = [d[:-1] for d in dirs] + [o["name"] for o in data if not is_parquet(o["name"])]
+                    if foreign:
+                        raise _Halt("blocked", f"layout conflict at {where}: foreign entry {withheld(foreign[0])} beside the Parquet files; a group holds only Parquet files")
+                    if len(data) < 2:
+                        raise _Halt("blocked", f"layout conflict at {where}: a group needs at least two direct Parquet files")
+                    if pattern is not None:
+                        data = [o for o in data if fnmatch.fnmatchcase(o["name"], pattern)]
+                        if len(data) < 2:
+                            raise _Halt("blocked", f"selection is not a group at {where}: {len(data)} file(s) match the pattern, at least two are needed")
+                elif dirs or len(data) < 2 or any(not is_parquet(o["name"]) for o in data):
+                    raise _Halt("blocked", f"layout conflict at {where}: a group needs at least two direct Parquet files and no other entries")
                 files, keys = sorted(((rel + o["name"], o) for o in data), key=lambda f: f[0]), []
+                selected = len(files)
+                if sample is not None and sample < selected:
+                    files = [files[i] for i in _sample_indices(selected, sample)]
                 emit("files", total=len(files), calls=budget.calls)
             else:
                 if kind != "hive":
@@ -693,14 +768,24 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
         for done, (file, obj) in enumerate(files, start=1):
             own = await _schema(store, file, obj, keys, budget, limits["max_footer_bytes"], cast(Callable[..., Any], decoder))
             emit("checked", done=done, total=len(files), calls=budget.calls)
-            if fields is None:
+            if as_format == "parquet-group":
+                union.add(file, own)
+            elif fields is None:
                 fields = own
             elif own != fields:
                 raise _Halt("blocked", f"schema conflict: {shown(file)} does not match the first file's columns")
+        if as_format == "parquet-group":
+            fields = union.fields()
     except _Halt as h:
         finding.update(status=h.status, reason=h.reason, partition_keys=[], files=[], fields=[])
+        if as_format == "parquet-group":
+            finding["sample"] = None
     else:
         finding.update(status="verified", reason=None, partition_keys=keys, files=paths if as_format in TABLES else [f for f, _ in files], fields=fields)
+        if as_format == "parquet-group":
+            finding["sample"] = None
+            if len(files) < selected:  # G5: the files read describe themselves and bind nothing
+                finding.update(status="sampled", reason=f"sample: {len(files)} of {selected} files read", sample={"read": len(files), "of": selected})
         if binding is not None:
             finding["binding"] = binding
     if as_format and finding["status"] == "verified" and binding is None:
@@ -717,7 +802,7 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     if type(doc.get("version")) is not int:
         raise ValueError("finding needs an integer version")
     version = doc["version"]
-    exact_keys(doc, FINDING_KEYS + (("binding",) if version == 2 else ()), (), "finding")
+    exact_keys(doc, FINDING_KEYS + (("binding",) if version == 2 else ()), ("sample",) if version == 2 else (), "finding")
     if version not in (1, 2) or expect(doc, "type", str) != "inspection":
         raise ValueError("unsupported finding version or type")
     expect(doc, "generated", str)
@@ -729,9 +814,15 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("finding needs a supported kind and a valid dataset name")
     if not safe_path(path, directory=kind != "file") or (kind == "file" and not path.lower().endswith(".parquet")):
         raise ValueError("finding path does not fit its kind")
+    if "sample" in doc and kind != "parquet-group":
+        raise ValueError("only a finding of a Parquet group carries sample")
     status = expect(doc, "status", str)
+    if status == "sampled":
+        raise ValueError("a sampled finding describes only the files read and binds nothing: it is not valid offline and not exportable")
     if status not in ("verified", "blocked", "incomplete"):
         raise ValueError("finding status must be verified, blocked or incomplete")
+    if doc.get("sample") is not None:
+        raise ValueError("only a sampled finding carries a sample")
     reason = expect(doc, "reason", str, none=True)
     if (status == "verified") != (reason is None):
         raise ValueError("only a verified finding has no reason")
@@ -753,7 +844,9 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
         return doc
     if not files or not fields or len(set(files)) != len(files) or files != sorted(files):
         raise ValueError("a verified finding needs unique, path-ordered files and non-empty fields")
-    _check_fields(fields, keys, kind)
+    _check_fields(fields, keys, kind, len(files))
+    if kind == "parquet-group" and all(f.get("missing_in", 0) > 0 for f in fields):
+        raise ValueError("a Parquet group needs a column that every file read has: without one the check would have ended as blocked")  # G4
     if version == 2:
         if any(not safe_path(file, directory=False) for file in files):
             raise ValueError("binding files must be safe relative paths")
@@ -843,14 +936,20 @@ def _check_ducklake_binding(doc: dict[str, Any], path: str, files: list[str], ke
     return doc
 
 
-def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str) -> None:
+def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str, read: int) -> None:
+    """``read`` is the number of files the columns were read from; a Parquet group counts the files that miss
+    each column (``missing_in``, G5), and a finding of 0.3.x without it has none missing."""
     names: set[str] = set()
     for f in fields:
-        exact_keys(f, FIELD_KEYS, (), "field")
+        exact_keys(f, FIELD_KEYS, ("missing_in",) if kind == "parquet-group" else (), "field")
         column = expect(f, "name", str)
         physical, datatype = expect(f, "physical", str), expect(f, "datatype", str)
         logical = expect(f, "logical", str, none=True)
-        expect(f, "nullable", bool)
+        nullable = expect(f, "nullable", bool)
+        if "missing_in" in f:
+            missing = expect(f, "missing_in", int)
+            if not 0 <= missing < read or (missing > 0 and not nullable):
+                raise ValueError("missing_in is smaller than the number of files read, and above zero only for a nullable column")
         if unbindable_name(column) is not None or column.lower() in names or (kind not in TABLES and column.lower() in {k.lower() for k in keys}):
             raise ValueError("field names must be text without control characters or a signature, be unique and not repeat a partition key")  # a table's partition columns are table columns
         names.add(column.lower())
@@ -874,6 +973,16 @@ def _check_hive_binding(path: str, keys: list[str], files: list[str]) -> None:
         for key, segment in zip(keys, segments[:-1], strict=True):  # the last segment is the file name
             if not HIVE_SEGMENT.fullmatch(segment) or segment.split("=")[0] != key:
                 raise ValueError("file segments must follow the partition key sequence")
+
+
+def check_group_options(as_format: str | None, files: str | None, sample: int | None) -> None:
+    """G3: the selection options of a Parquet group are checked first, before a root, an inventory or a store is looked at."""
+    if (files is not None or sample is not None) and as_format != "parquet-group":
+        raise ValueError("files and sample are only allowed with as_format parquet-group")
+    if files is not None and (not isinstance(files, str) or not files):
+        raise ValueError("files must be a non-empty glob for the file names")
+    if sample is not None and (type(sample) is not int or not 2 <= sample <= MAX_SAMPLE):
+        raise ValueError(f"sample must be an integer from 2 to {MAX_SAMPLE}")
 
 
 async def inspect(
@@ -904,9 +1013,16 @@ async def inspect(
     catalog: str | None = None,
     schema: str | None = None,
     table: str | None = None,
+    files: str | None = None,
+    sample: int | None = None,
 ) -> dict[str, Any]:
     """Inspect exactly one selection of an inventory afresh (I1). Nothing is read before
     document, path, name, root and connection agree; a missing extra raises ImportError.
+
+    ``as_format="parquet-group"`` takes the whole group, or with ``files`` the files whose name matches the
+    case-sensitive glob (at least two must remain), and reads every footer, or with ``sample`` (2 to 1000)
+    that many files spread over the sorted selection, first and last included (G3, G4). The result is the
+    union of the columns read: ``verified`` for all files, ``sampled`` for some, never a binding for a sample.
 
     ``as_format="delta"`` binds the current state of a Delta table from its log alone (T2): classic
     checkpoints and contiguous commits below the allowed root, never a data file, under the
@@ -926,6 +1042,7 @@ async def inspect(
     validate_budget(**limits)
     if as_format not in (None, "parquet-group", "pydala", "delta", "iceberg", "ducklake"):
         raise ValueError("as_format must be parquet-group, pydala, delta, iceberg or ducklake")
+    check_group_options(as_format, files, sample)
     if as_format == "iceberg" and metadata_path is None:
         raise ValueError("an Iceberg table needs metadata_path: the current metadata file, confirmed by the caller, relative to the table root")
     if metadata_path is not None and (as_format != "iceberg" or not isinstance(metadata_path, str) or not _iceberg.plain(metadata_path)):
@@ -969,4 +1086,4 @@ async def inspect(
         store = spec.open()
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise ValueError("name must match [A-Za-z_][A-Za-z0-9_]{0,127}")
-    return await _unwrap(_inspect_store(store, spec, candidate, name, limits, decoder, as_format, metadata_path, catalog_file, schema, table))
+    return await _unwrap(_inspect_store(store, spec, candidate, name, limits, decoder, as_format, metadata_path, catalog_file, schema, table, files, sample))
