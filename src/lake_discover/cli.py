@@ -21,7 +21,7 @@ from lake_discover.inspection import (
     DEFAULT_MAX_METADATA_BYTES,
     inspect,
 )
-from lake_discover.inventory import check_filters, find, project, scan
+from lake_discover.inventory import check_filters, find, group_summary, project, scan
 from lake_discover.ossie import export_ossie
 
 BUDGET_ARGS = (
@@ -229,16 +229,18 @@ def _coverage(doc: dict[str, Any]) -> str:
 
 
 def _table(search: dict[str, Any]) -> str:
-    """path, kind and status of every match (and schema.table for a DuckLake search), then one coverage
-    line; nothing but safe inventory fields."""
+    """path, kind and status of every match (and schema.table for a DuckLake search, files and families
+    of a Parquet group), then one coverage line; nothing but safe inventory fields."""
     ducklake = any("schema" in c for c in search["matches"])
     rows = [(c["path"], c["kind"], c["status"], ".".join(p if isinstance(p, str) else "<withheld>" for p in (c.get("schema"), c.get("table"))) if ducklake else str(c.get("table"))) for c in search["matches"]]  # a withheld name is never printed
+    groups = [group_summary(c) for c in search["matches"]]
     width = len("path")
     for row in rows:
         width = max(width, len(row[0]))
-    lines = [f"{'path':<{width}}  {'kind':<13} status" + ("  table" if ducklake else "")]
-    for path, kind, status, table in rows:
-        lines.append(f"{path:<{width}}  {kind:<13} {status}" + (f"  {table}" if ducklake else ""))
+    status_width = max([len("status"), *(len(row[2]) for row in rows)]) if any(groups) else 0  # the last column needs no padding
+    lines = [f"{'path':<{width}}  {'kind':<13} {'status':<{status_width}}" + ("  table" if ducklake else "") + ("  group" if any(groups) else "")]
+    for (path, kind, status, table), group in zip(rows, groups, strict=True):
+        lines.append(f"{path:<{width}}  {kind:<13} {status:<{status_width}}" + (f"  {table}" if ducklake else "") + (f"  {group}" if group else ""))
     coverage = f"{len(rows)} match(es); {'catalog' if ducklake else 'scan'} {search['status']}" + (f": {search['reason']}" if search["reason"] else "")
     return "\n".join(lines) + f"\n\n{coverage}; {search['used']['calls']} calls; {len(search['unvisited'])} unvisited prefix(es)\n"
 

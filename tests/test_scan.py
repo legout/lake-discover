@@ -272,7 +272,7 @@ def test_cli_json_and_yaml_are_the_same_inventory_and_match_the_s3_example(tmp_p
     assert as_json["budget"] == {"max_calls": 1000, "max_depth": 25, "deadline_s": 120.0, "call_timeout_s": 30.0, "concurrency": 8}
     assert as_json["used"]["calls"] == 1 and set(as_json["used"]) == {"calls", "elapsed_s"}
     assert as_json["candidates"] == [
-        {"path": ".", "kind": "file-group", "status": "candidate", "children": 2, "evidence": ["files: 2; whether they belong together is not visible from names"]},
+        {"path": ".", "kind": "file-group", "status": "candidate", "children": 2, "format": "parquet", "evidence": ["files: 2; whether they belong together is not visible from names"]},
         {"path": "actual.parquet", "kind": "file", "format": "parquet", "status": "candidate", "evidence": [".parquet"]},
         {"path": "budget.parquet", "kind": "file", "format": "parquet", "status": "candidate", "evidence": [".parquet"]},
     ]

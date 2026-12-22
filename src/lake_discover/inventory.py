@@ -2,7 +2,9 @@
 
 Classification uses names only. Each successfully listed prefix yields one entry; direct
 files of ``file-group`` and ``mixed`` prefixes become separate ``file`` entries so that
-every file is an individually selectable candidate with a path relative to the root.
+every file is an individually selectable candidate with a path relative to the root. The
+exception is a pure Parquet group (two or more direct files, all Parquet): it carries
+``format: parquet`` and names its families (G2); the files of a family are no candidates (G1).
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from lake_discover._store import (
     DEFAULT_MAX_METADATA_BYTES,
     FLAGGED,
     LIMITS,
+    PLAIN_NAME,
     REF_NAME,
     Budget,
     BudgetExhausted,
@@ -42,6 +45,12 @@ DELTA_COMMIT = re.compile(r"^[0-9]{20}\.json$")  # legacy 10-digit commit names 
 ICEBERG_META = re.compile(r"\.metadata\.json$")
 HIVE_SEGMENT = re.compile(r"^[^/=]+=[^/=]+$")  # exactly one '=' and two non-empty parts
 NUMERIC = re.compile(r"^[0-9]+(-[0-9]+)*$")
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+DIGITS = re.compile(r"[0-9]+")
+FAMILIES_SHOWN = 10  # families named in the evidence of a group; the rest is counted
+FAMILY_LINE = re.compile(r"name family ([^:]+): ([0-9]+) files, first ")  # matched at the line start; the names in it are plain or withheld
+FURTHER_LINE = re.compile(r"further name families: ([0-9]+), files: [0-9]+$")
+WITHHELD = "<name withheld>"
 TABLE_KINDS = ("conflict", "delta", "iceberg")  # a table format is evidenced at this level: nothing below is a loose file
 KINDS = (
     "conflict", "delta", "delta-marker", "iceberg", "iceberg-marker",
@@ -101,9 +110,57 @@ def classify(objs: list[str], dirs: list[str]) -> tuple[str, str, list[str], str
     return "empty", "uncertain", ["no objects and no directories; empty or non-existent, a listing cannot tell"], None, [], False
 
 
+def base_name(name: str) -> str:
+    """The name family key of one file (G2): no extension, UUIDs as ``<uuid>``, then every digit run as ``#``; case stays."""
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return DIGITS.sub("#", UUID.sub("<uuid>", stem))
+
+
+def is_parquet(name: str) -> bool:
+    return name.lower().endswith(".parquet")
+
+
+def name_families(names: list[str]) -> list[tuple[str, int, str]]:
+    """(base name, files, first name in path order) of every family with at least two files: largest first, then by base name."""
+    members: dict[str, list[str]] = {}
+    for name in sorted(names):
+        members.setdefault(base_name(name), []).append(name)
+    families = [(base, len(found), found[0]) for base, found in members.items() if len(found) >= 2]
+    return sorted(families, key=lambda f: (-f[1], f[0]))
+
+
+def shown(name: str) -> str:
+    """A name in the evidence only within the plain alphabet (S3)."""
+    return name if PLAIN_NAME.fullmatch(name) else WITHHELD
+
+
+def family_evidence(families: list[tuple[str, int, str]]) -> list[str]:
+    # the base name is shown only when the unchanged name of its first example is plain: a literal # or <uuid>
+    # in that name is a character outside the alphabet, not one of our marks
+    lines = [f"name family {base if PLAIN_NAME.fullmatch(first) else WITHHELD}: {count} files, first {shown(first)}" for base, count, first in families[:FAMILIES_SHOWN]]
+    rest = families[FAMILIES_SHOWN:]
+    if rest:
+        lines.append(f"further name families: {len(rest)}, files: {sum(count for _, count, _ in rest)}")
+    return lines
+
+
+def group_summary(candidate: dict[str, Any]) -> str | None:
+    """Files and families of a marked group for the table, read back from its own fields; None for any other candidate."""
+    if candidate["kind"] != "file-group" or candidate.get("format") != "parquet" or "children" not in candidate:
+        return None
+    named = [m for line in candidate["evidence"] if (m := FAMILY_LINE.match(line))]
+    further = next((int(m[1]) for line in candidate["evidence"] if (m := FURTHER_LINE.match(line))), 0)
+    summary = f"{candidate['children']} files"
+    if not named:
+        return summary
+    listed = ", ".join(f"{m[1]} ({m[2]})" for m in named) + (f", +{further} more" if further else "")
+    total = len(named) + further
+    return f"{summary}; {total} {'family' if total == 1 else 'families'}: {listed}"
+
+
 def file_entry(prefix: str, name: str) -> dict[str, Any]:
     """One direct file as its own candidate; the extension is a hint, not a content check."""
-    if name.lower().endswith(".parquet"):
+    if is_parquet(name):
         fmt, evidence = "parquet", ".parquet"
     else:
         fmt, evidence = "unknown", f".{name.rsplit('.', 1)[-1]}" if "." in name else "no extension"
@@ -190,7 +247,13 @@ async def _list_prefix(
     entry = {"path": rel or ".", "kind": kind, "status": status, "children": children}
     if keys:
         entry["partition_keys"] = keys
+    names = [o["name"] for o in objs]
+    pure = kind == "file-group" and not dropped and len(names) >= 2 and all(is_parquet(n) for n in names)  # a hidden child could be a foreign file
+    families = name_families(names) if pure else []
+    if pure:
+        entry["format"] = "parquet"
     entry["evidence"] = evidence
+    evidence.extend(family_evidence(families))
     sidecars = sorted(o["name"] for o in objs if o["name"] in SIDECARS)
     if sidecars and not any(e.startswith("sidecars: ") for e in evidence):
         evidence.append(f"sidecars: {', '.join(sidecars)}")
@@ -201,7 +264,8 @@ async def _list_prefix(
         evidence.append(
             f"{dropped} child name(s) not safely representable or symlink(s) not followed; this prefix is incomplete"
         )
-    files = [file_entry(rel, o["name"]) for o in objs] if kind in ("file-group", "mixed") else []
+    family_bases = {base for base, _, _ in families}  # a member is never selectable one by one (G1)
+    files = [file_entry(rel, n) for n in names if base_name(n) not in family_bases] if kind in ("file-group", "mixed") else []
     next_prefixes: list[tuple[str, int]] = []
     skipped: list[str] = []
     if expand and dirs:
@@ -415,8 +479,10 @@ def _candidate(c: dict[str, Any]) -> None:
         if "children" in c or "partition_keys" in c:
             raise ValueError("file candidates have no children or partition keys")
     else:
-        if not safe_path(path, directory=True) or "format" in c:
-            raise ValueError("prefix candidates need a relative directory path and no format")
+        if not safe_path(path, directory=True):
+            raise ValueError("prefix candidates need a relative directory path")
+        if "format" in c and not (kind == "file-group" and c["format"] == "parquet"):
+            raise ValueError("only a file-group candidate may carry a format, and only parquet")
     if "children" in c:
         expect(c, "children", int)
     if "partition_keys" in c and (kind != "hive" or len(string_list(c["partition_keys"], "partition_keys")) != 1):
@@ -521,7 +587,10 @@ def project(inventory: dict[str, Any], *, name: str | None = None, format: str |
     for c in candidates:
         kind = c["kind"]
         direct = direct_files.get(c["path"], []) if kind == "file-group" and format == "parquet" else []
-        pure_group = c["status"] == "candidate" and len(direct) >= 2 and len(direct) == c.get("children") and all(f["format"] == "parquet" for f in direct)
+        # the marker decides; an inventory without it (0.3.x) is read through the individual files of a group
+        pure_group = kind == "file-group" and format == "parquet" and (c.get("format") == "parquet" or (
+            c["status"] == "candidate" and len(direct) >= 2 and len(direct) == c.get("children") and all(f["format"] == "parquet" for f in direct)
+        ))
         if format is not None and not (kind in FORMAT_KINDS[format] or (kind == "file" and format == "parquet" and c["format"] == "parquet") or pure_group):
             continue
         if format is None and kind in CONTAINERS:
