@@ -39,6 +39,8 @@ Jeder Schritt setzt den Nachweis des vorherigen voraus. Ein Verantwortlicher je 
 
 **Grenzen:** Nur Listing, kein Inhalt; keine automatische Auswahl aus Namen.
 
+**Nachweis (21.12.2026):** Umgesetzt in `ef267bb` durch einen Orca-Worker (Claude Code, `claude-sonnet-5-5`), geprüft von Reviewer (`gpt-6.3-astra`) und Verifier (`gpt-6.1-terra`). `tests/test_families.py` (14 Tests) deckt Abnahme 1 ab, dazu eine geänderte Erwartung in `test_scan.py` (Wurzelgruppe mit zwei Parquet-Dateien trägt `format: parquet`). Suite unter `tests/sandbox.sh`: 343 bestanden. Zwei Feststellungen für M20: Der Rückfall für Inventare ohne Merkmal ist nur über `inventory.project()` erreichbar, die CLI hat keinen Eingang dafür; Basisnamen und Beispiele außerhalb des einfachen Alphabets erscheinen als `<name withheld>`. Der einzige Review-Befund dazu wurde zweimal korrigiert, das zweite Mal ohne weitere Runde (Owner-Entscheid). Nicht gepusht.
+
 ### M19 · Auswahl, Stichprobe, Bindung (G3–G5)
 
 **Ergebnis:** `--files` und `--sample` in CLI und Python, vier Status mit `sample` und `missing_in`, Export nur aus `verified`.
