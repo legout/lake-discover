@@ -1,6 +1,6 @@
 # Storage and table formats
 
-Version 0.3.1 supports the backends and format subsets below. Connecting to a storage location and verifying a dataset are separate operations: detecting a table does not by itself establish its active files.
+Version 0.3.1, the release on PyPI, supports the backends and format subsets below, except where a row or the limits section says *unreleased*. The Parquet group features of spec 0005 (name families and the group marker, `--files`, `--sample`, the `sampled` status, the union schema) and column names kept as written are unreleased development state: a checkout and `uv run --locked` are needed, and the 0.3.1 package refuses `--files` and `--sample` and blocks names such as `487`. Connecting to a storage location and verifying a dataset are separate operations: detecting a table does not by itself establish its active files.
 
 ## Storage backends
 
@@ -22,14 +22,25 @@ For [S3 connections](../how-to/s3.md), static environment or direct credentials 
 
 | Format or layout | What discovery reports | What you can inspect and export |
 | --- | --- | --- |
-| Single Parquet file | A file candidate for a `.parquet` name | The selected file, if its footer and schema pass inspection. |
+| Single Parquet file | A file candidate for a `.parquet` name. A file that belongs to a name family of a pure group is no candidate of its own. | The selected file, if its footer and schema pass inspection. Column names are kept as written; see the limits below. |
 | Hive-partitioned Parquet | A layout hint from directories such as `year=2026/month=01/` | The selected Hive directory after checking all partition paths and file footers. |
-| Flat group of Parquet files | Individual files; `find --format parquet` also shows pure groups of at least two direct Parquet files. | explicitly inspect the whole group with `--as parquet-group`; without it, individual files stay separate. |
+| Flat group of Parquet files | A `file-group` candidate (in 0.3.1: all files of the group as separate candidates, no marker). Unreleased: a pure group (at least two direct files, all Parquet, no foreign entry) carries `format: parquet`, lists its name families in the evidence and is shown by `find --format parquet` as one row. Family members are no separate candidates; other files stay individual. | `--as parquet-group` checks all direct Parquet files and binds them when the columns decoded from their footers are identical, in the same order with the same Parquet types and nullability; footer bytes and row counts are not compared (0.3.1). Unreleased: `--files GLOB` selects files, the union schema accepts compatible footers, and `--sample N` with `N` below the number of selected files reads only `N` (`sampled`, exit code 3, not exportable); a complete check, also with a sample of at least that number, can be `verified` and exported. |
 | Delta Lake | `_delta_log/` and evidence such as 20-digit JSON commit names | `--as delta` resolves the current state from classic checkpoints and the contiguous commits above them (a documented subset; `parquet` extra), binds table id and version, and exports offline. Data files are never read. |
 | Apache Iceberg | `metadata/` and `*.metadata.json` names, including metadata files directly under the candidate | `--as iceberg --metadata-path FILE` binds the snapshot that the caller-confirmed metadata file names, from its JSON, Avro manifest list and manifests (a documented subset; no extra needed), binds table uuid and snapshot id, and exports offline. Data files are never read. |
 | DuckLake | no scan finds a catalog; `find ROOT --format ducklake --catalog FILE` lists the live tables of a local DuckDB catalog's newest snapshot without listing the root. | `inspect ROOT --as ducklake --catalog FILE --schema S --table T` binds that table's schema and active files at that snapshot from the catalog, read read-only by the `ducklake` extra without the `ducklake` extension (a documented subset), and exports offline. Data files are never read. |
-| PyDala2 layouts | Named sidecars are recorded as hints; they do not prove PyDala2 ownership. | `--as pydala` inspects a flat group or Hive layout using fresh listings and every footer. The three named root sidecars are ignored, never opened or deserialized. No snapshot or catalog import. |
+| PyDala2 layouts | Named sidecars are recorded as hints; they do not prove PyDala2 ownership. | `--as pydala` inspects a flat group or Hive layout using fresh listings and every footer, with an exact schema comparison and no `--files` or `--sample`. The three named root sidecars are ignored, never opened or deserialized. No snapshot or catalog import. |
 | CSV, JSON, ORC and other files | Names may appear as files of unknown format | No schema inspection or export. JSON and YAML are document formats, not input table readers. |
+
+### Limits of Parquet groups and column names
+
+The following describes unreleased development state, except where it says that a mode keeps its behavior.
+
+- **No type widening.** A column that has another Parquet type in two files of a group (INT32 against INT64, or another logical annotation) blocks; a column missing in some files is allowed and becomes nullable.
+- **No recursive groups.** A group holds only direct Parquet files; a subdirectory, `_SUCCESS` or any other foreign entry blocks, even when `--files` would not select it. Use `--as pydala` where a Hive layout or the PyDala sidecars apply.
+- **No samples, selection filters or union schemas for Hive, PyDala or tables.** Hive and PyDala keep the complete footer check and the exact schema comparison, and `--files` and `--sample` are refused for them. Delta, Iceberg and DuckLake read table metadata, never the footers of data files, and keep their documented subsets.
+- **A sample is not a binding.** It describes only the files it read and cannot be exported. The complete check needs three ranges per file, so a large group needs a raised `--max-calls`; the budget is never raised for you.
+- **A name family is a hint**, not a selection. Its members cannot be inspected alone.
+- **Column names are kept as written**, with digits, spaces and special characters; the export derives the Ossie identifier and quotes the SQL expression. Names with signatures (signed URLs, signature or SAS parameters), empty names, control characters, more than 1024 characters, and columns that differ only in letter case still block. Two columns whose derived identifiers collide (`a-b`, `a_b`) are `verified` but refuse the export as a whole.
 
 A marker directory alone can be a false positive. Check the [candidate status and evidence](documents.md#inventory) before interpreting a match. lake-discover does not treat the files under a detected Delta or Iceberg boundary as loose Parquet: those files may include obsolete data.
 

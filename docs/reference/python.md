@@ -48,7 +48,7 @@ Returns an inventory after listing one root. It does not read object contents. F
 
 ## `find`
 
-Use `await find(root, name='*.parquet', format='parquet')` to get filtered `matches`. Check `status` before treating an empty result as evidence that nothing matched. For inspection, use the inventory from `await scan(root)` instead. Python `find` does not return the underlying inventory; the CLI can save it in the same pass with `--inventory-out`.
+Use `await find(root, name='*.parquet', format='parquet')` to get filtered `matches`. Check `status` before treating an empty result as evidence that nothing matched. For inspection, use the inventory from `await scan(root)` instead. Python `find` does not return the underlying inventory; the CLI can save it in the same pass with `--inventory-out`. To search an inventory you already hold (for example one saved by 0.3.1 or earlier, which has no `format: parquet` marker on its groups), call the pure function `lake_discover.inventory.project(inventory, name=…, format=…)`: it lists nothing, takes the same filters and recognizes a pure group by the marker or, without it, through its individual `file` candidates. It is not one of the public exports.
 
 ```python
 async def find(
@@ -105,10 +105,12 @@ async def inspect(
     catalog: str | None = None,
     schema: str | None = None,
     table: str | None = None,
+    files: str | None = None,
+    sample: int | None = None,
 ) -> dict
 ```
 
-Returns one inspection finding, including a status. It re-lists the selection and checks Parquet metadata; it never writes to the source. Install the `parquet` extra for this function, except for an Iceberg table (no extra) or a DuckLake table (`ducklake` extra). `path` is required unless a DuckLake table is selected.
+Returns one inspection finding, including a status. It re-lists the selection and checks Parquet metadata; it never writes to the source. Install the `parquet` extra for this function, except for an Iceberg table (no extra) or a DuckLake table (`ducklake` extra). `path` is required unless a DuckLake table is selected. `files` and `sample` select and sample a Parquet group; they are unreleased development state, not in the 0.3.1 package (see [Explicit Parquet groups](#explicit-parquet-groups)).
 
 ## `export_ossie`
 
@@ -138,9 +140,25 @@ For option meanings, valid names, roots and budgets, see the [CLI reference](cli
 
 ## Explicit Parquet groups
 
-`await inspect(root, inventory, path="finance/", name="finance", as_format="parquet-group")` checks all direct Parquet files in the selected flat group. `as_format="pydala"` accepts a flat group or Hive layout and excludes only `_metadata`, `_common_metadata`, and `_file_metadata` at the dataset root; it never opens or deserializes those sidecars. Other files and table markers block verification. Without an explicit mode, the existing single-file and strict Hive behavior remains.
+`await inspect(root, inventory, path="finance/", name="finance", as_format="parquet-group")` checks the direct Parquet files in the selected flat group. `as_format="pydala"` accepts a flat group or Hive layout and excludes only `_metadata`, `_common_metadata`, and `_file_metadata` at the dataset root; it never opens or deserializes those sidecars. Other files and table markers block verification. Without an explicit mode, the existing single-file and strict Hive behavior remains.
 
 These modes produce a version 2 finding with exact sorted file paths and a Parquet root binding. An optional `max_metadata_bytes` defaults to 64 MiB; these modes read no metadata objects. `export_ossie` validates v1 and v2 findings offline and emits logical names, not an executable physical binding.
+
+For a Parquet group, two keywords narrow and sample the check. Unreleased development state: `files=` and `sample=` are not in the 0.3.1 package, whose `inspect()` raises `TypeError` for them; use a checkout (`uv run --locked`). The same holds for the `sampled` status, `missing_in` and column names kept as written.
+
+```python
+finding = await inspect(
+    root, inventory, path="raw/", name="results", as_format="parquet-group",
+    files="results_2*", sample=20,
+)
+```
+
+- `files` is a case-sensitive glob on the file names without their path; at least two files must match, otherwise the finding is `blocked` without any footer access.
+- `sample` is an integer from 2 to 1000: that many files, spread over the selection sorted by path with the first and the last included, are read instead of all. A `sample` of at least the number of selected files reads all of them.
+- An empty or non-string `files`, a `sample` outside 2 to 1000 or of another type (`bool` and `float` included), either keyword with another `as_format`, and a selection that is no pure group (for example a candidate path that is a member of a name family, or a folder with a foreign entry in an inventory made by this version) raise `ValueError` before any storage access. Only an inventory made by 0.3.1 or earlier gets a fresh listing for a group without the marker; the [CLI reference](cli.md#old-inventories) describes both cases.
+- The finding has `status` `verified`, `sampled`, `blocked` or `incomplete`, and the keys `reason`, `binding`, `files`, `fields` and `sample`. Every field carries `missing_in`. A `sampled` finding has `binding: None`, `sample: {"read": N, "of": M}` and the files and union schema of the files read; it is refused by `export_ossie` with `ValueError`. Only `verified` is exported. The [documents reference](documents.md#explicit-groups-version-2) lists the keys and the offline validation rules.
+
+The CLI writes the same document as `inspect` for the same arguments, apart from `generated` and `used`.
 
 ## Delta tables
 

@@ -1,6 +1,6 @@
 # Documents and statuses
 
-The package release is **0.3.1**. Inventories and searches use schema version 1; inspection findings use version 1 or 2 depending on the selection. `scan` and `inspect` default to YAML; use `--format json` for JSON. `find` defaults to a table; use `--output json` or `--output yaml` for a search document. The Python API returns dictionaries. These artifacts may contain sensitive names and paths.
+The package release on PyPI is **0.3.1**. This reference also describes the repository state after it: name families and the group marker, the `sampled` status with `sample` and `missing_in`, and column names kept as written with derived Ossie identifiers (spec 0005). These are unreleased and not in 0.3.1; the sections that describe them say so. Inventories and searches use schema version 1; inspection findings use version 1 or 2 depending on the selection. `scan` and `inspect` default to YAML; use `--format json` for JSON. `find` defaults to a table; use `--output json` or `--output yaml` for a search document. The Python API returns dictionaries. These artifacts may contain sensitive names and paths.
 
 ## Inventory
 
@@ -10,8 +10,8 @@ The top-level fields are `version: 1`, `type: inventory`, `generated`, `root`, `
 
 | Kind | Status | Meaning |
 | --- | --- | --- |
-| `file` | `candidate` | One file; `format: parquet` is an extension hint, not a content check. |
-| `file-group` | `candidate` | A prefix containing only files. Select a group explicitly with `--as parquet-group` or `--as pydala`; individual files remain separate. |
+| `file` | `candidate` | One file; `format: parquet` is an extension hint, not a content check. A file of a name family in a pure group is not a `file` candidate. |
+| `file-group` | `candidate` | A prefix containing only files. Select a group explicitly with `--as parquet-group` or `--as pydala`. `format: parquet` marks a pure group (see below); the members of its name families are not separate candidates, other files remain separate. |
 | `hive` | `candidate` or `uncertain` | Two or more same-key `key=value` children, or one child respectively; deeper levels remain unverified. |
 | `delta` / `delta-marker` | `candidate` / `blocked` | A `_delta_log/` with a 20-digit JSON commit / without such a commit. |
 | `iceberg` / `iceberg-marker` | `candidate` / `uncertain` | A `*.metadata.json` found / a bare `metadata/` directory. Select either explicitly with `--as iceberg --metadata-path`. |
@@ -21,13 +21,21 @@ The top-level fields are `version: 1`, `type: inventory`, `generated`, `root`, `
 | `empty` | `uncertain` | An empty listing cannot distinguish empty from non-existent. |
 | `unknown` | `denied`, `not-found`, `error`, or `incomplete` | Listing failed or was not completed; not reported as empty. |
 
+### Pure groups and name families
+
+Unreleased (development state, not in 0.3.1): inventories of 0.3.1 have no marker and list every file of a group as a candidate.
+
+A `file-group` carries `format: parquet` when at least two direct files belong to it and all of them are Parquet by extension. This is the one prefix kind that may carry `format`; a folder with `_SUCCESS`, a PyDala sidecar or any other non-Parquet file, a subdirectory, a child the listing cannot represent safely (a signed-query name or a symbolic link, which also makes the prefix `incomplete`) or fewer than two files has no marker, and its files stay individual candidates. The marker is a hint from the listing, like the extension: it is not a content check.
+
+Within a marked group, the files that share a base name form a name family of at least two files, and those files are not listed as `file` candidates: the group is the candidate. The base name is the file name without its extension, each UUID replaced by `<uuid>`, then each other run of digits by `#`. A file without a family stays a `file` candidate. The `evidence` of the group holds, after `files: N; whether they belong together is not visible from names`, up to ten lines `name family BASE: COUNT files, first EXAMPLE` (largest family first, then by base name; the example is the first file in path order), and one line `further name families: K, files: N` for the rest. A base name or example outside the plain name alphabet is written as `<name withheld>`. The lines are a hint from the listing and never a selection. A table shows the group as one row with its number of files and families.
+
 A marker confirmation can itself carry a failure status. An inventory is `incomplete` if needed listings fail, budget limits stop work, names or symlinks are skipped, or prefixes remain `unvisited`. A blocked marker or empty result alone does not make it incomplete. A child name that carries a signed query (presigned-URL or SAS parameters) is skipped like an unrepresentable name: it never appears as a path, partition key or evidence, its prefix is `incomplete`, and no hint below it is selectable.
 
 ## Search
 
 `find` returns or writes a search object with `version: 1`, `type: search`, `root`, `status`, `reason`, `used`, `unvisited`, and `matches`. The status, reason and coverage fields are those of the one scan it ran; `matches` holds the unmodified candidates that passed both filters, in inventory order. It replaces no inventory: to inspect a match, save the scan with `--inventory-out`.
 
-A candidate matches a format when it is an individual Parquet file or Hive hint (`parquet`), or a Delta or Iceberg candidate including its weak marker (`delta`, `iceberg`). `parquet` also matches a pure group of at least two direct Parquet files. A `ducklake` search is not a scan: see below. Without a format every candidate except `unknown`, `mixed` and `empty` matches. `--name` is a case-sensitive glob against the last path part; the root `.` is compared by the root name.
+A candidate matches a format when it is an individual Parquet file or Hive hint (`parquet`), or a Delta or Iceberg candidate including its weak marker (`delta`, `iceberg`). `parquet` also matches a pure group, found through its `format: parquet` marker; `--name` compares only the path of the group, never a name family. An inventory without the marker (from 0.3.1 or earlier) stays readable: there, a pure group is recognized through its individual `file` candidates (at least two, all Parquet, as many as the group has `children`). The command line scans afresh and never reads such an inventory for `find`; the fallback is reachable only through the Python function `lake_discover.inventory.project(inventory, name=…, format=…)`. A `ducklake` search is not a scan: see below. Without a format every candidate except `unknown`, `mixed` and `empty` matches. `--name` is a case-sensitive glob against the last path part; the root `.` is compared by the root name.
 
 ### DuckLake search
 
@@ -35,21 +43,52 @@ A candidate matches a format when it is an individual Parquet file or Hive hint 
 
 ## Inspection finding
 
-Top-level fields are `version: 1`, `type: inspection`, `generated`, `root`, `connection`, `path`, `kind`, `name`, `status`, `reason`, `budget`, `used`, `partition_keys`, `files`, and `fields`. `used.range_bytes` is the sum of requested range lengths.
+Top-level fields are `version: 1`, `type: inspection`, `generated`, `root`, `connection`, `path`, `kind`, `name`, `status`, `reason`, `budget`, `used`, `partition_keys`, `files`, and `fields`. `used.range_bytes` is the sum of requested range lengths. A version 2 finding adds `binding`; a `parquet-group` finding also carries `sample`.
 
 | Status | Meaning |
 | --- | --- |
 | `verified` | The selection passed; reason is null and a binding is present. |
 | `blocked` | A marker, layout, name, format, or schema conflict was observed. |
 | `incomplete` | Access, source identity, a range response, time, or budget prevented completion. |
+| `sampled` | Only for `kind: parquet-group`: some of the selected files were read and are compatible. They describe only those files and bind nothing; see [explicit groups](#explicit-groups-version-2). |
 
 Blocked and incomplete findings have a reason and empty `partition_keys`, `files`, and `fields`. A verified file finding binds exactly its selected file and no partition keys. A verified Hive finding binds all exact file paths and partition keys in path order. Partition values remain in the file paths, so `month=01` stays `01`. Fields appear in footer order, each with `name`, Parquet `physical` and `logical` types, `nullable`, and mapped Ossie `datatype`.
 
 ### Explicit groups: version 2
 
-`inspect --as parquet-group` selects all direct Parquet files of a flat group; it requires at least two and blocks on other entries. `--as pydala` accepts a flat group or Hive layout and excludes only `_metadata`, `_common_metadata`, and `_file_metadata` at the selected dataset root. Those sidecars are never read or deserialized. Neither mode infers a catalog, snapshot, or ownership. Normal Hive inspection does not silently ignore the sidecars.
+The version 2 binding of `parquet-group` and `pydala` is part of 0.3.1. Unreleased (development state, not in 0.3.1): the union schema, the `sampled` status, `sample` and `missing_in`. In 0.3.1, a group is `verified` only when every file has the identical schema.
 
-These selections emit `version: 2`, `kind: parquet-group` or `pydala`, a `binding: {format: parquet, path: <selected root>}`, `budget.max_metadata_bytes`, and `used.metadata_bytes` (zero for these selections). Verified findings carry exact sorted file paths, partition keys and fields. Blocked or incomplete findings have `binding: null` and empty lists. Export validates both version 1 and version 2 offline; the Ossie draft still needs a consumer to bind the exact files.
+`inspect --as parquet-group` selects the direct Parquet files of a flat group, all of them or those whose name matches `--files`, and checks them as described in the [CLI reference](cli.md#explicit-parquet-groups). `--as pydala` accepts a flat group or Hive layout and excludes only `_metadata`, `_common_metadata`, and `_file_metadata` at the selected dataset root. Those sidecars are never read or deserialized. Neither mode infers a catalog, snapshot, or ownership. Normal Hive inspection does not silently ignore the sidecars.
+
+These selections emit `version: 2`, `kind: parquet-group` or `pydala`, a `binding: {format: parquet, path: <selected root>}`, `budget.max_metadata_bytes`, and `used.metadata_bytes` (zero for these selections). Blocked or incomplete findings have `binding: null` and empty lists. Export validates both version 1 and version 2 offline; the Ossie draft still needs a consumer to bind the exact files.
+
+A `parquet-group` finding has four statuses and the keys `reason`, `binding`, `files`, `fields` and `sample`; PyDala findings carry neither `sample` nor `missing_in`, and keep the exact schema comparison.
+
+| Status | `reason` | `binding` | `files` | `fields` | `sample` | Exit code |
+| --- | --- | --- | --- | --- | --- | ---: |
+| `verified` | null | the group | every selected file, sorted by path | the union schema | null | 0 |
+| `sampled` | `sample: N of M files read` | null | the `N` files read | the union schema of those files | `{read: N, of: M}` | 3 |
+| `blocked` | the category | null | empty | empty | null | 3 |
+| `incomplete` | the category | null | empty | empty | null | 3 |
+
+`verified` means every selected file was read and the footers are compatible. `sampled` means `N` of `M` files were read, the files at the indices the CLI reference gives, and compatible; it says nothing about the other files and is never exported. `blocked` covers a conflict in or between the files read (no shared column, `schema conflict` for a column with different Parquet types, a name that differs only in case), a selection with fewer than two files, and a foreign entry beside the Parquet files. `incomplete` covers a budget, deadline or access stop before the check ended, also during a sample, and a source that changed while it was read.
+
+Every field of a `verified` or `sampled` group finding carries `missing_in`, the number of files read that lack the column. A column that is missing in some file is `nullable: true`; the fields are in the order of the first file read, then of first appearance. A finding of 0.3.x has neither `sample` nor `missing_in`: both stay valid, and absent keys mean every file was read and no column is missing.
+
+Offline validation and export refuse:
+
+- a `sampled` finding, of any kind, and a `sample` that is not null;
+- `sample` on any kind other than `parquet-group`, and `missing_in` outside the fields of a `parquet-group`;
+- a `missing_in` that is not smaller than the number of `files`, that is negative or not an integer, or that is above zero for a column with `nullable: false`;
+- a group in which every column is missing in at least one file, because such a check would have ended as `blocked` (no shared column).
+
+### Column names
+
+Unreleased (development state, not in 0.3.1): 0.3.1 blocks every column name outside `[A-Za-z_][A-Za-z0-9_]{0,127}`.
+
+Every Parquet column appears in `fields[].name` exactly as written: with digits (`487`), spaces (`order number`), brackets or quotes, and also non-ASCII text. This holds for files, Hive datasets, groups, PyDala layouts and the table formats. Inspection still blocks, and offline validation and export refuse, a name that is empty, that has control characters or more than 1024 characters, that carries a signature (a recognizable signed URL or a signature or SAS parameter), or that differs from another column of the dataset only in letter case. Reasons never quote a name outside the plain name alphabet; they say `<name withheld>` or give the column's position. Partition keys taken from directory names keep their earlier rule. A reader from before this change (0.3.1 and earlier) refuses a finding that carries such a name.
+
+The identifier in the Ossie draft is derived from the name only at export (see below); the finding stays unchanged.
 
 ### Delta tables: version 2
 
@@ -89,4 +128,10 @@ DuckLake types map to the same Ossie datatypes: `boolean` to Boolean; `int8`, `i
 
 ## Ossie model draft
 
-Export produces an Ossie `0.3.0.dev0` model with one dataset per finding. A dataset's `name` and `source` are its logical name; fields use the mapped datatype and a double-quoted SQL column expression. The draft includes no physical paths, partitions, credentials, relationships, or descriptions. It is not an executable binding: keep the findings and arrange the logical sources separately. Export validates the entire input and fails without a partial model on any conflict or unverified finding.
+Export produces an Ossie `0.3.0.dev0` model with one dataset per finding. Only a `verified` finding is exported; `blocked`, `incomplete` and `sampled` findings are refused. A dataset's `name` and `source` are its logical name. Each field has an identifier, the mapped datatype and a SQL expression:
+
+- The identifier is the Parquet name itself when it matches `[A-Za-z_][A-Za-z0-9_]{0,127}`. Otherwise it is derived: every other character becomes `_`, a result that starts with a digit gets a `c` in front, and it is cut to 128 characters. `487` becomes `c487`, `order number` becomes `order_number` and `Messwert [mm]` becomes `Messwert__mm_`.
+- The expression is the Parquet name in double quotes with each embedded double quote doubled, and nothing else: `"487"`, `"order number"` and `"a"" + ""b"` for the name `a" + "b`, whose identifier is `a_____b`.
+- Two fields of one dataset with the same identifier, letter case ignored (`a-b` and `a_b`), refuse the whole export, also beside other valid findings. Nothing is renamed silently; the findings stay `verified`.
+
+The draft includes no physical paths, partitions, credentials, relationships, or descriptions. It is not an executable binding: keep the findings and arrange the logical sources separately. Export validates the entire input and fails without a partial model on any conflict or unverified finding.

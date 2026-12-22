@@ -37,7 +37,7 @@ Every document carries `status`, `reason`, `used` (calls and seconds) and `unvis
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Complete scan or search (also with zero matches), verified finding, exported model |
-| 3 | Incomplete scan or search, or a blocked/incomplete finding; the document was written |
+| 3 | Incomplete scan or search, or a blocked, incomplete or sampled finding; the document was written |
 | 2 | Invalid invocation, selection or export input; nothing was requested, no document |
 | 1 | Missing extra, I/O failure or internal error; no document |
 
@@ -53,15 +53,27 @@ lake-discover inspect ROOT inventory.json --path finance/ --name finance --as pa
 lake-discover inspect ROOT --as ducklake --catalog /lake/lake.ducklake --schema main --table orders --name orders --out orders.yaml
 ```
 
+**Unreleased development state** (spec 0005, not in the PyPI package 0.3.1): the group features below, `--files`, `--sample`, name families, `sampled` and column names kept as written need a checkout and `uv run --locked --extra parquet lake-discover …`. The published 0.3.1 refuses `--files` and `--sample` with exit code 2 and blocks names such as `487`: check `lake-discover inspect --help` for `--files`, and tell the user rather than working around it.
+
+A folder with at least two direct Parquet files and no foreign entry (subfolder, `_SUCCESS`, CSV) is a `file-group` candidate with `format: parquet`; its `evidence` lists the name families. A family is a hint from the listing, not a selection, and a member cannot be inspected alone (exit code 2 with a new inventory). Select the group, all of it or by file name, and sample a large one first:
+
+```sh
+lake-discover inspect ROOT inventory.json --path raw/ --name raw --as parquet-group --files 'results_2*' --sample 20 --out sample.yaml
+lake-discover inspect ROOT inventory.json --path raw/ --name raw --as parquet-group --files 'results_2*' --max-calls 30000 --deadline 3600 --out raw.yaml
+```
+
+`--files` is a case-sensitive glob on file names (at least two match), `--sample N` reads `N` files (2 to 1000) and only `--as parquet-group` takes either. A file of another type, a subfolder or a column type that differs between files blocks the group.
+
 Repeat the root, endpoint and credential options of the scan: `inspect` re-lists the path and rechecks the selection instead of trusting its old status. A table needs its `--as` mode. Delta and Iceberg candidates are never loose Parquet files, so without the mode such a selection is refused.
 
 | Finding `status` | What it means | What you do |
 | --- | --- | --- |
 | `verified` | `files`, `partition_keys` and `fields` are bound as observed; a table also carries its table id and version or snapshot | Export it |
 | `blocked` | A marker, layout, name, format or schema conflict, or a feature outside the supported subset; the reason names the category | Report the reason; nothing can be exported, and a workaround is not allowed |
-| `incomplete` | Access, a changed source, time or budget stopped the check | Fix the cause (permissions, `--deadline`, `--max-metadata-bytes`) and run a fresh inspection |
+| `sampled` | Group only, `N` below the number `M` of selected files: `N` of `M` read and compatible, `sample: {read, of}`, no binding, exit 3 (`N` of `M` or more reads all and can be `verified`) | Show the schema as a preview of those files only; repeat without `--sample` and with `--max-calls` above three ranges per file (say so), and export only the `verified` result |
+| `incomplete` | Access, a changed source, time or budget stopped the check | Fix the cause (permissions, `--deadline`, `--max-calls`, `--max-metadata-bytes`) and run a fresh inspection |
 
-Only metadata is read: three ranges per Parquet file, the Delta log, the Iceberg metadata and manifests, a private copy of the DuckLake catalog. Rows are never read, and the data files of a table are never opened.
+A group finding is the union schema of its files: `missing_in` counts the files without a column, and column names stay as written (the export derives the Ossie identifier). Only metadata is read: three ranges per Parquet file, the Delta log, the Iceberg metadata and manifests, a private copy of the DuckLake catalog. Rows are never read, and the data files of a table are never opened.
 
 ## 5. Export verified findings, offline
 
@@ -87,7 +99,8 @@ Never put keys or tokens on a command line you show the user, never print the en
 
 - Do not read the data with pandas, PyArrow, DuckDB or `aws s3 cp` to answer a schema question. The finding is the evidence, with the ranges and identity checks that make it trustworthy, and a quick read of a Delta or Iceberg directory can pick up obsolete files.
 - Do not invent partition names for numeric directories, joins, keys or business meaning. A `hive` hint is a layout, not proof that the files belong together.
-- Do not export a blocked or incomplete finding, and do not replace a blocked table by its loose Parquet files. Raise a budget when the cause is a budget; stop and report when the cause is a conflict. The finding with its reason is the deliverable: do not write a stub, placeholder or fallback model file to satisfy a request for a model, because a file that looks like a model will be taken for one.
+- Do not treat a name family as a selection, and do not present a `sampled` finding as the schema of the whole group: a sample describes only the files it read.
+- Do not export a blocked, incomplete or sampled finding, and do not replace a blocked table by its loose Parquet files. Raise a budget when the cause is a budget; stop and report when the cause is a conflict. The finding with its reason is the deliverable: do not write a stub, placeholder or fallback model file to satisfy a request for a model, because a file that looks like a model will be taken for one.
 - Inventories and findings carry real paths and names. Keep them local, summarize counts and statuses, and do not paste whole inventories into chats or issues.
 
 ## Report

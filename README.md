@@ -6,6 +6,8 @@ lake-discover finds dataset boundaries, inspects selected metadata and drafts Ap
 
 Version 0.3.1 works with local directories, S3-compatible storage, Azure Blob and ADLS Gen2 through Blob, Microsoft Fabric OneLake's Files area, and Google Cloud Storage. It inspects Parquet files, Hive layouts, explicit Parquet groups and PyDala2 layouts. It can also bind supported subsets of Delta Lake, Apache Iceberg and DuckLake tables.
 
+**Unreleased development state.** The Parquet group features of spec 0005 (name families and the `format: parquet` marker, `--files`, `--sample`, the `sampled` status, the union schema with `missing_in`) and column names kept as written with derived Ossie identifiers are not part of the published 0.3.1 package. They need a checkout of the repository and `uv run --locked` (add `--extra parquet` for inspection). With 0.3.1 from PyPI, `--files` and `--sample` are refused with exit code 2, Python `inspect()` raises `TypeError` for `files=` and `sample=`, and a column name outside `[A-Za-z_][A-Za-z0-9_]{0,127}` blocks the finding.
+
 Support varies by format and backend. Cloud access has been tested with synthetic endpoints, not live services; DuckLake has been tested with synthetic catalogs, not catalogs created by the DuckLake extension. See the [storage and format support matrix](https://legout.github.io/lake-discover/reference/support/) for details and limitations.
 
 ## Install
@@ -27,6 +29,8 @@ lake-discover find s3://example-bucket/ --profile lab --format parquet \
 ```
 
 Replace the bucket and profile with your own. `find` lists the root once; the name filter narrows the results, not the listing. The saved inventory can be passed to `inspect`, and verified findings can be passed to `export ossie`. DuckLake uses an explicitly supplied catalog instead of an inventory. Follow the [local tutorial](https://legout.github.io/lake-discover/tutorials/local-parquet/) or the [inspection guide](https://legout.github.io/lake-discover/how-to/inspect-lake/) for complete examples.
+
+**Unreleased, not in 0.3.1 from PyPI (checkout and `uv run --locked` only).** A folder of Parquet files can be one group candidate; files with the same base name form a name family, which is a hint and not a selection. Inspect a large group in two steps: a sample first (`--as parquet-group --files 'results_2*' --sample 20`). With more than 20 matching files and compatible footers the finding is `sampled` (exit code 3, not exportable); a type conflict makes it `blocked` and a budget or time stop `incomplete`, both exit code 3. With 20 or fewer matching files all are read, and the finding can be `verified` (exit code 0) but is `blocked` or `incomplete` (exit code 3) on a conflict or a stop. Fewer than two matches fail the selection (`blocked`, exit code 3) without any footer check. Next come the complete check with a raised `--max-calls` (three ranges per file) and the export from the `verified` finding. See [a large folder](https://legout.github.io/lake-discover/how-to/inspect-lake/#a-large-folder-of-parquet-files).
 
 `--progress` writes progress to stderr, leaving stdout for the result. The optional `rich` extra provides a live display in a terminal; otherwise progress is plain text.
 

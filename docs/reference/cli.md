@@ -33,18 +33,18 @@ For local roots, output paths must be outside the source root, including paths r
 | Option | Meaning |
 | --- | --- |
 | `--name GLOB` | Case-sensitive glob for the last path part without slash; for `.` the root name. |
-| `--format parquet\|delta\|iceberg\|ducklake` | Dataset format to keep: a search filter, not an output format. Parquet means individual Parquet files and Hive hints; Delta and Iceberg include their weak markers. `ducklake` searches a local catalog instead of scanning; see [DuckLake tables](#ducklake-tables). |
-| `--output json\|yaml` | The search object as a document. Default: a table of path, kind and status with one coverage line. |
+| `--format parquet\|delta\|iceberg\|ducklake` | Dataset format to keep: a search filter, not an output format. Parquet means individual Parquet files, Hive hints and pure Parquet groups (the candidates with `format: parquet`, shown as one row; see [Explicit Parquet groups](#explicit-parquet-groups)); Delta and Iceberg include their weak markers. `ducklake` searches a local catalog instead of scanning; see [DuckLake tables](#ducklake-tables). |
+| `--output json\|yaml` | The search object as a document. Default: a table of path, kind and status with one coverage line; a pure Parquet group adds a `group` column with its number of files and its name families. |
 | `--catalog FILE` | DuckLake only, required with `--format ducklake`: a local DuckDB catalog file. The root is not listed; the matches carry `schema` and `table` and their `path` is the table's data directory below the root. |
 | `--max-metadata-bytes N` | DuckLake search only: largest catalog file (write-ahead log included) that is opened; default 67108864. |
 | `--inventory-out FILE` | Also save the unfiltered scan, including any coverage gaps, as a JSON inventory, from the same pass. Not available for a DuckLake search. |
 | `--out FILE` | Output target for the table or document; default `-`. |
 
-Both filters are validated before anything is listed: an empty name or an unknown format is exit code 2 with zero requests. `--format ducklake` and `--catalog` need each other, and `--inventory-out` and `--max-metadata-bytes` are refused without them: exit code 2 before the catalog is opened. In a DuckLake search `--name` is a glob for the table name. Filters combine with AND. Without a format, every candidate except the pure containers `unknown`, `mixed` and `empty` is a match. Exit code 0 means the scan was complete, also with zero matches; an incomplete scan is exit code 3 even when the filter found matches. `--out` and `--inventory-out` must be distinct new files outside a local source root; both are checked before any work, and each file is written completely on its own. The search output is not an inventory; use `--inventory-out` when you want to inspect what you found.
+Both filters are validated before anything is listed: an empty name or an unknown format is exit code 2 with zero requests. `--format ducklake` and `--catalog` need each other, and `--inventory-out` and `--max-metadata-bytes` are refused without them: exit code 2 before the catalog is opened. In a DuckLake search `--name` is a glob for the table name. `--name` matches only the path of a candidate, never a name family: `--name 'results_*'` does not find the group whose files carry that name. Filters combine with AND. Without a format, every candidate except the pure containers `unknown`, `mixed` and `empty` is a match. Exit code 0 means the scan was complete, also with zero matches; an incomplete scan is exit code 3 even when the filter found matches. `--out` and `--inventory-out` must be distinct new files outside a local source root; both are checked before any work, and each file is written completely on its own. The search output is not an inventory; use `--inventory-out` when you want to inspect what you found.
 
 ## Selection and names
 
-`INVENTORY` must be a version 1 inventory for the same root and connection options. `--path` is an exact root-relative file or Hive candidate from it; Hive directory paths end in `/`, except root `.`. A single Parquet file or Hive dataset is selected per inspection. `--as parquet-group` and `--as pydala` select file groups and PyDala layouts, `--as delta` selects a Delta candidate; `--as iceberg` with `--metadata-path` selects an Iceberg one. A DuckLake table is selected without an inventory and without `--path`: `--as ducklake` with `--catalog FILE`, `--schema NAME` and `--table NAME` (see below).
+`INVENTORY` must be a version 1 inventory for the same root and connection options. `--path` is an exact root-relative file or Hive candidate from it; Hive directory paths end in `/`, except root `.`. A single Parquet file or Hive dataset is selected per inspection. `--as parquet-group` and `--as pydala` select file groups and PyDala layouts (a member of a name family is never selected on its own, and `--files` and `--sample` narrow or sample a `parquet-group` selection, unreleased development state that 0.3.1 does not have; see [Explicit Parquet groups](#explicit-parquet-groups)), `--as delta` selects a Delta candidate; `--as iceberg` with `--metadata-path` selects an Iceberg one. A DuckLake table is selected without an inventory and without `--path`: `--as ducklake` with `--catalog FILE`, `--schema NAME` and `--table NAME` (see below).
 
 `--name` and `--model` match `[A-Za-z_][A-Za-z0-9_]{0,127}`. Dataset names must be unique ignoring case across findings; field names must be unique ignoring case within a dataset and must not collide with partition keys.
 
@@ -108,7 +108,7 @@ Without the flag there are no progress messages. Results and errors still use th
 | Code | Result |
 | --- | --- |
 | 0 | Complete inventory, complete search (also with zero matches), verified finding, or successful export. |
-| 3 | Incomplete inventory or search, or blocked/incomplete finding was written. |
+| 3 | Incomplete inventory or search, or a blocked, incomplete or sampled finding was written. |
 | 2 | Invalid invocation, document, selection, or export conflict. |
 | 1 | Missing extra, I/O failure without a result, or internal error. |
 | 130 | User abort. |
@@ -121,7 +121,74 @@ Version 0 inventories are rejected: scan again for version 1. Paths are now rela
 
 ## Explicit Parquet groups
 
-`inspect ROOT INVENTORY --path finance/ --name finance --as parquet-group` explicitly binds all direct Parquet files in a flat group; at least two are required, and foreign files or directories block the group. `--as pydala` accepts a flat group or a Hive layout and ignores only `_metadata`, `_common_metadata`, and `_file_metadata` at the selected dataset root; they are never opened or deserialized. A normal Hive inspection does not ignore them. Both choices emit a version 2 finding with an exact binding; the optional `--max-metadata-bytes` defaults to 64 MiB (no metadata-object bytes are read by these modes).
+!!! warning "Unreleased development state"
+    Name families, the `format: parquet` marker, `--files`, `--sample`, the `sampled` status and the union schema with `missing_in` are not in the 0.3.1 package on PyPI. With 0.3.1, `--files` and `--sample` are refused with exit code 2, and a group is bound only when all files have the identical schema. Run them from a checkout with `uv run --locked --extra parquet lake-discover …`.
+
+`inspect ROOT INVENTORY --path raw/ --name results --as parquet-group` binds the direct Parquet files of a flat folder, all of them or a selection by file name. `--as pydala` accepts a flat group or a Hive layout and ignores only `_metadata`, `_common_metadata`, and `_file_metadata` at the selected dataset root; they are never opened or deserialized. A normal Hive inspection does not ignore them. Both choices emit a version 2 finding with an exact binding; the optional `--max-metadata-bytes` defaults to 64 MiB (no metadata-object bytes are read by these modes). Everything below about `--files`, `--sample`, name families and the union schema applies to `--as parquet-group` only: Hive and PyDala keep the complete check and the exact schema comparison, and take neither option.
+
+### Name families and the group marker
+
+A listing shows names only. A folder that holds nothing but files stays a `file-group` candidate. It carries `format: parquet` when at least two of its direct files belong to it and all of them are Parquet (by the `.parquet` extension, in any case); a folder with `_SUCCESS`, a PyDala sidecar, any other non-Parquet file, a subdirectory or a child that the listing cannot represent safely (a signed-query name or a symbolic link; the prefix is then `incomplete`) has no marker. A file name outside the plain name alphabet (a space, for example) does not remove the marker: it is only written as `<name withheld>` in the evidence. `find --format parquet` finds a group through the marker and shows it as one row.
+
+In a marked group, the files that share a **base name** form a **name family**. The base name is the file name without its extension, with every UUID (8-4-4-4-12 hexadecimal digits, any case) replaced by `<uuid>` and then every other run of digits by `#`; letter case is kept. A family has at least two files. Its members are not listed as `file` candidates: the group is the candidate. A file without a family stays a `file` candidate and can be inspected alone. Files of a folder without the marker always stay individual candidates.
+
+The `evidence` of the group names up to ten families, largest first and then by base name, each with its number of files and the first file in path order as an example, and counts the remaining families and their files. A base name or example outside the plain name alphabet is shown as `<name withheld>`. A family is a hint from the listing: it is never a selection, and the base name alone never binds anything. A member that an old inventory still lists as a `file` is blocked when inspected alone (see below).
+
+### Selecting files and sampling
+
+| Option | Meaning |
+| --- | --- |
+| `--files GLOB` | Only with `--as parquet-group`. Keeps the files of the group whose name matches the case-sensitive glob (`*`, `?`, `[…]`), compared with the file name without its path, like `find --name`. At least two files must match. The glob is not recorded in the finding and never quoted in a reason. |
+| `--sample N` | Only with `--as parquet-group`, integer from 2 to 1000. Reads the footers of `N` files instead of all of the selection. |
+
+An empty glob, a `--sample` outside 2 to 1000, either option without `--as parquet-group`, and a selection that is not a pure group are invalid input with exit code 2. The first three are checked before the root or the inventory file is read or any storage is touched. Whether the path names a pure group is decided from the inventory: the inventory file is read and validated first (a missing or unreadable file is exit code 1), then a selection that is not eligible is exit code 2, still before any storage access. The group is always listed again, and the glob is applied to that fresh listing; the folder must still hold only Parquet files, so a foreign entry blocks even when the glob would not select it. Zero or one match is `blocked` ("selection is not a group") without any footer access.
+
+Without `--sample`, every file of the selection is read. With `--sample N` and `N` smaller than the number `M` of selected files, the files at the indices `floor(i·(M−1)/(N−1))` for `i` from 0 to `N−1` of the selection sorted by path are read, the first and the last included; an `N` of `M` or more reads all files. Each file costs three ranges, as for any Parquet file. A sample describes only the files it read: it says nothing about the others and does not replace covering every family.
+
+Reading goes through the files in path order and stops at the first hindering observation. The files are compatible when:
+
+- they share at least one column; fully disjoint schemas block;
+- a column that occurs in several files has the same Parquet type everywhere, physical and logical; there is no widening, so INT32 against INT64 blocks with `schema conflict`;
+- a column missing in at least one file belongs to the union schema and is `nullable: true`; otherwise its nullability is kept when it is the same in all files and `true` when it differs;
+- the columns keep the order of the first footer, then new columns in the order of their first appearance.
+
+Every column of the result carries `missing_in`, the number of files read that lack it.
+
+### Results
+
+The finding has `version: 2`, `kind: parquet-group` and the keys `reason`, `binding`, `files`, `fields` and `sample` (see [documents](documents.md#explicit-groups-version-2)):
+
+| Status | When | Exit code |
+| --- | --- | ---: |
+| `verified` | All selected files were read and are compatible. `binding` names the group, `files` all selected files, `fields` the union schema. | 0 |
+| `sampled` | `N` of `M` files were read and are compatible. `reason` is `sample: N of M files read`, `sample` is `{read: N, of: M}`, `files` and `fields` describe the files read, `binding` is null. | 3 |
+| `blocked` | A conflict in or between the files read, a selection that is not a group, or a foreign entry. `binding`, `files` and `fields` are empty. | 3 |
+| `incomplete` | The budget, the deadline or access stopped the check before it ended, also during a sample. `binding`, `files` and `fields` are empty. | 3 |
+
+Only `verified` can be exported: `export ossie` refuses a `sampled` finding with exit code 2.
+
+### A large folder in two steps
+
+The default budget of 1000 calls does not cover a large group, and `--max-calls` is never raised for you. A sample shows the schema first at a fraction of the requests. The complete check then reads every selected file and needs `--max-calls` above three times the number of files plus the calls that list the way to the folder (the example below suits a selection of fewer than 9,900 files):
+
+```sh
+lake-discover inspect /data/lake inventory.json --path raw/ --name results \
+  --as parquet-group --files 'results_2*' --sample 20 --out sample.yaml
+lake-discover inspect /data/lake inventory.json --path raw/ --name results \
+  --as parquet-group --files 'results_2*' --max-calls 30000 --deadline 3600 --out results.yaml
+```
+
+The first command ends with a `sampled` finding and exit code 3 when more than 20 files match and the footers read are compatible. With 20 or fewer matching files it reads all of them and can already be `verified` with exit code 0; conflicting schemas are `blocked` and a budget or time stop is `incomplete`, both exit code 3. A sample never confirms the files it did not read. The second command reads every selected file and can end with `verified` and exit code 0. No cost or run time is promised: see [limits](#limits).
+
+### Old inventories
+
+An inventory from 0.3.1 or earlier has no `format` at a group and lists every file of every group as a `file` candidate. It stays readable. An inventory counts as old when a group without the marker looks pure through its own file candidates: at least two, all Parquet, and as many as the group has `children`. For such an inventory:
+
+- `--as parquet-group` is accepted for a group without the marker, and the fresh listing decides: a folder with a foreign entry is `blocked` and a pure one is checked;
+- a member of a name family that the inventory still lists as a `file` is `blocked` ("member of a name family") when it is inspected alone, without any footer access; a file without a family stays inspectable;
+- `find --format parquet` recognizes a pure group through its file candidates. The CLI always scans afresh, so only the Python function `lake_discover.inventory.project(inventory, name=…, format=…)` applies this to a saved inventory.
+
+An old inventory that contains only folders with foreign entries (for example only `_SUCCESS` beside Parquet files) is indistinguishable from a new one, because no group gives it away as old. Selecting such a folder with `--as parquet-group` is then invalid input, exit code 2 before any storage access (after the inventory file is read). This is accepted: scan again, or use `--as pydala` where it applies. With a new inventory, the path of a family member is no candidate at all and ends the same way.
 
 ## Delta tables
 
