@@ -42,6 +42,8 @@ def export_ossie(findings: list[dict[str, Any]], *, model: str) -> dict[str, Any
         fields: list[dict[str, Any]] = []
         identifiers: set[str] = set()
         for f in finding["fields"]:
+            if f.get("unknown"):  # E3: a column empty in every file read has no type to release
+                raise ValueError(f"column {f['name']!r} of dataset {finding['name']!r} is empty in every file read: its type is undetermined; nothing is exported")
             identifier = ossie_name(f["name"])
             if identifier.lower() in identifiers:  # two Parquet names may derive the same identifier; nothing is renamed silently
                 raise ValueError(f"two fields of dataset {finding['name']!r} derive the same Ossie name; nothing is exported")

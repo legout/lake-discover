@@ -144,6 +144,14 @@ def family_evidence(families: list[tuple[str, int, str]]) -> list[str]:
     return lines
 
 
+def family_fields(families: list[tuple[str, int, str]]) -> list[dict[str, Any]]:
+    """S1: the families of the evidence as structure, the same ten and the same withholding: ``[{pattern, count, first}]``."""
+    return [
+        {"pattern": base if PLAIN_NAME.fullmatch(first) else WITHHELD, "count": count, "first": shown(first)}
+        for base, count, first in families[:FAMILIES_SHOWN]
+    ]
+
+
 def group_summary(candidate: dict[str, Any]) -> str | None:
     """Files and families of a marked group for the table, read back from its own fields; None for any other candidate."""
     if candidate["kind"] != "file-group" or candidate.get("format") != "parquet" or "children" not in candidate:
@@ -252,6 +260,7 @@ async def _list_prefix(
     families = name_families(names) if pure else []
     if pure:
         entry["format"] = "parquet"
+        entry["name_families"] = family_fields(families)
     entry["evidence"] = evidence
     evidence.extend(family_evidence(families))
     sidecars = sorted(o["name"] for o in objs if o["name"] in SIDECARS)
@@ -467,7 +476,7 @@ def validate_inventory(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def _candidate(c: dict[str, Any]) -> None:
-    exact_keys(c, ("path", "kind", "status", "evidence"), ("children", "format", "partition_keys", "http_status"), "candidate")
+    exact_keys(c, ("path", "kind", "status", "evidence"), ("children", "format", "partition_keys", "http_status", "name_families"), "candidate")
     path, kind = expect(c, "path", str), expect(c, "kind", str)
     if kind not in KINDS or expect(c, "status", str) not in STATUSES:
         raise ValueError("unknown candidate kind or status")
@@ -485,6 +494,15 @@ def _candidate(c: dict[str, Any]) -> None:
             raise ValueError("only a file-group candidate may carry a format, and only parquet")
     if "children" in c:
         expect(c, "children", int)
+    if "name_families" in c:
+        if not (kind == "file-group" and c.get("format") == "parquet") or not isinstance(c["name_families"], list) or len(c["name_families"]) > FAMILIES_SHOWN:
+            raise ValueError(f"name_families belongs to a marked Parquet group and lists at most {FAMILIES_SHOWN} families")
+        for family in c["name_families"]:
+            exact_keys(family, ("pattern", "count", "first"), (), "name family")
+            expect(family, "pattern", str)
+            expect(family, "first", str)
+            if expect(family, "count", int) < 2:
+                raise ValueError("a name family has at least two files")
     if "partition_keys" in c and (kind != "hive" or len(string_list(c["partition_keys"], "partition_keys")) != 1):
         raise ValueError("only hive hints carry exactly one partition key")
     if "http_status" in c and not 100 <= expect(c, "http_status", int) <= 599:

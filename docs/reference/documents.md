@@ -1,6 +1,6 @@
 # Documents and statuses
 
-The package release on PyPI is **0.3.1**. This reference also describes the repository state after it: name families and the group marker, the `sampled` status with `sample` and `missing_in`, and column names kept as written with derived Ossie identifiers (spec 0005). These are unreleased and not in 0.3.1; the sections that describe them say so. Inventories and searches use schema version 1; inspection findings use version 1 or 2 depending on the selection. `scan` and `inspect` default to YAML; use `--format json` for JSON. `find` defaults to a table; use `--output json` or `--output yaml` for a search document. The Python API returns dictionaries. These artifacts may contain sensitive names and paths.
+The package release on PyPI is **0.3.1**. This reference also describes the repository state after it: name families and the group marker, the `sampled` status with `sample` and `missing_in`, and column names kept as written with derived Ossie identifiers (spec 0005). These are unreleased and not in 0.3.1; the sections that describe them say so. Spec 0006 adds, also unreleased, empty columns (`empty_in`, `unknown`), `conflicts` and `name_families`. Inventories and searches use schema version 1; inspection findings use version 1 or 2 depending on the selection. `scan` and `inspect` default to YAML; use `--format json` for JSON. `find` defaults to a table; use `--output json` or `--output yaml` for a search document. The Python API returns dictionaries. These artifacts may contain sensitive names and paths.
 
 ## Inventory
 
@@ -28,6 +28,8 @@ Unreleased (development state, not in 0.3.1): inventories of 0.3.1 have no marke
 A `file-group` carries `format: parquet` when at least two direct files belong to it and all of them are Parquet by extension. This is the one prefix kind that may carry `format`; a folder with `_SUCCESS`, a PyDala sidecar or any other non-Parquet file, a subdirectory, a child the listing cannot represent safely (a signed-query name or a symbolic link, which also makes the prefix `incomplete`) or fewer than two files has no marker, and its files stay individual candidates. The marker is a hint from the listing, like the extension: it is not a content check.
 
 Within a marked group, the files that share a base name form a name family of at least two files, and those files are not listed as `file` candidates: the group is the candidate. The base name is the file name without its extension, each UUID replaced by `<uuid>`, then each other run of digits by `#`. A file without a family stays a `file` candidate. The `evidence` of the group holds, after `files: N; whether they belong together is not visible from names`, up to ten lines `name family BASE: COUNT files, first EXAMPLE` (largest family first, then by base name; the example is the first file in path order), and one line `further name families: K, files: N` for the rest. A base name or example outside the plain name alphabet is written as `<name withheld>`. The lines are a hint from the listing and never a selection. A table shows the group as one row with its number of files and families.
+
+Unreleased (spec 0006): the same families are also structured. A marked group carries `name_families: [{pattern, count, first}]`, the same up to ten families in the same order and with the same withholding as the evidence lines (`pattern` is the base name, `first` the first file in path order; either is `<name withheld>` outside the plain alphabet); a marked group without a family has `[]`. The families beyond ten are only counted in the evidence. `evidence` is unchanged and stays the display text. An inventory without the key stays valid.
 
 A marker confirmation can itself carry a failure status. An inventory is `incomplete` if needed listings fail, budget limits stop work, names or symlinks are skipped, or prefixes remain `unvisited`. A blocked marker or empty result alone does not make it incomplete. A child name that carries a signed query (presigned-URL or SAS parameters) is skipped like an unrepresentable name: it never appears as a path, partition key or evidence, its prefix is `incomplete`, and no hint below it is selectable.
 
@@ -75,11 +77,25 @@ A `parquet-group` finding has four statuses and the keys `reason`, `binding`, `f
 
 Every field of a `verified` or `sampled` group finding carries `missing_in`, the number of files read that lack the column. A column that is missing in some file is `nullable: true`; the fields are in the order of the first file read, then of first appearance. A finding of 0.3.x has neither `sample` nor `missing_in`: both stay valid, and absent keys mean every file was read and no column is missing.
 
+**Empty columns** (unreleased, spec 0006). A column is *empty* in a file when the footer statistics of every row group show that all its values are null (`null_count == num_values`; `num_values` counts the nulls). Only the footer is read, never a row. An empty column says nothing about its type, because writers give an all-null column a type of their own (often `DOUBLE` without annotation):
+
+- Empty against typed is compatible. The column takes the type of the files where it is not empty, is `nullable: true`, and `empty_in` counts the empty files. Two different types where neither column is empty still block (`DOUBLE` with values against `STRING`; no type widening).
+- A column that is empty wherever it is present has no type: `unknown: true` with `physical`, `logical` and `datatype` set to null, `nullable: true`, and `empty_in` equal to the number of files that have it. The finding is `verified`, but `export ossie` refuses it and names the column.
+- A footer without a null-count statistic (written without statistics, or an Arrow null column) does not show emptiness. It matters only when its type collides with another file's type: the finding is then `incomplete` with the reason `statistics missing: …` and not `blocked`. Without a collision the statistic plays no role, and a file with no row group has none.
+
+Every field of a `parquet-group` finding carries `empty_in` (default 0) and `unknown` (default false) next to `missing_in`; Hive, PyDala, single files and the table formats carry neither and compare their schemas exactly as before.
+
+**Structured conflicts.** A `parquet-group` finding carries `conflicts`, a list that is empty except for a `blocked` finding caused by a type conflict, where it holds the first conflict found: `{column, a: {type, file}, b: {type, file}}`. `type` is the physical type, followed by the annotation when there is one (`DOUBLE`, `BYTE_ARRAY STRING`), `a` is the first file read with that column typed and `b` the file that contradicts it. A column name or file path outside the plain name alphabet is `<name withheld>` here too. `reason` is unchanged and stays the display text.
+
+The new keys are additive and the document keeps `version: 1` for inventories and findings: a reader that ignores unknown keys can ignore them. The strict validation of this package from before spec 0006 (0.3.1 and the development state before it) does not ignore them: it refuses a finding with `conflicts`, `empty_in` or `unknown` and an inventory with `name_families`.
+
 Offline validation and export refuse:
 
 - a `sampled` finding, of any kind, and a `sample` that is not null;
 - `sample` on any kind other than `parquet-group`, and `missing_in` outside the fields of a `parquet-group`;
 - a `missing_in` that is not smaller than the number of `files`, that is negative or not an integer, or that is above zero for a column with `nullable: false`;
+- `empty_in` or `unknown` outside the fields of a `parquet-group`, an `empty_in` above the number of files that have the column, above zero for a column with `nullable: false`, an `unknown` column with a type, and a column that is empty wherever it is present without `unknown: true` (or the reverse);
+- `conflicts` on any kind other than `parquet-group`, entries that are not `{column, a: {type, file}, b: {type, file}}`, and entries in a finding that is not `blocked`;
 - a group in which every column is missing in at least one file, because such a check would have ended as `blocked` (no shared column).
 
 ### Column names
@@ -132,6 +148,7 @@ Export produces an Ossie `0.3.0.dev0` model with one dataset per finding. Only a
 
 - The identifier is the Parquet name itself when it matches `[A-Za-z_][A-Za-z0-9_]{0,127}`. Otherwise it is derived: every other character becomes `_`, a result that starts with a digit gets a `c` in front, and it is cut to 128 characters. `487` becomes `c487`, `order number` becomes `order_number` and `Messwert [mm]` becomes `Messwert__mm_`.
 - The expression is the Parquet name in double quotes with each embedded double quote doubled, and nothing else: `"487"`, `"order number"` and `"a"" + ""b"` for the name `a" + "b`, whose identifier is `a_____b`.
+- A column with `unknown: true` (empty in every file read) refuses the whole export and is named in the error: it has no type to release.
 - Two fields of one dataset with the same identifier, letter case ignored (`a-b` and `a_b`), refuse the whole export, also beside other valid findings. Nothing is renamed silently; the findings stay `verified`.
 
 The draft includes no physical paths, partitions, credentials, relationships, or descriptions. It is not an executable binding: keep the findings and arrange the logical sources separately. Export validates the entire input and fails without a partial model on any conflict or unverified finding.

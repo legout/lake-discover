@@ -79,9 +79,9 @@ LISTING_NAME = PLAIN_NAME  # a plain name; anything else is withheld from reason
 class _Halt(Exception):
     """The first hindering observation ends the inspection with this status and safe reason."""
 
-    def __init__(self, status: str, reason: str):
+    def __init__(self, status: str, reason: str, conflicts: list[dict[str, Any]] | None = None):
         super().__init__(reason)
-        self.status, self.reason = status, reason
+        self.status, self.reason, self.conflicts = status, reason, conflicts or []
 
 
 def map_datatype(physical: str, logical: str | None) -> str | None:
@@ -163,8 +163,25 @@ def _logical(lt: Any) -> str | None:
     }.get(d["Type"], lambda: d["Type"].upper())()
 
 
+def _empty(meta: Any, column: int) -> bool | None:
+    """E1: True when the footer statistics of every row group show that all values of the column are null
+    (``null_count == num_values``; ``num_values`` counts the nulls), False when one shows a value, None when
+    a statistic is missing or the file has no row group. Only the footer is read, never a row."""
+    if meta.num_row_groups == 0:
+        return None
+    empty = True
+    for g in range(meta.num_row_groups):
+        chunk = meta.row_group(g).column(column)
+        stats = chunk.statistics
+        if stats is None or not stats.has_null_count:
+            return None
+        empty = empty and stats.null_count == chunk.num_values
+    return empty
+
+
 def _decoder() -> Callable[[bytes, list[str]], list[dict[str, Any]]]:
-    """The optional footer decoder: PyArrow on an isolated in-memory buffer, never on a store or path."""
+    """The optional footer decoder: PyArrow on an isolated in-memory buffer, never on a store or path.
+    Each field also carries ``empty`` (E1): True, False, or None when the footer has no statistic."""
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -176,7 +193,8 @@ def _decoder() -> Callable[[bytes, list[str]], list[dict[str, Any]]]:
 
     def read(buffer: bytes, partition_keys: list[str]) -> list[dict[str, Any]]:
         try:
-            schema = pq.ParquetFile(pa.BufferReader(buffer)).metadata.schema
+            meta = pq.ParquetFile(pa.BufferReader(buffer)).metadata
+            schema = meta.schema
         except Exception as e:  # ArrowInvalid, NotImplemented, OSError: damaged, truncated or encrypted
             raise _Halt("blocked", f"format conflict: the footer is not decodable ({type(e).__name__})") from e
         if len(schema) == 0:
@@ -201,7 +219,7 @@ def _decoder() -> Callable[[bytes, list[str]], list[dict[str, Any]]]:
             datatype = map_datatype(physical, logical)
             if datatype is None:
                 raise _Halt("blocked", f"schema conflict: column {plain} has type {physical} {logical or 'without annotation'}, which has no Ossie datatype")
-            fields.append({"name": c.name, "physical": physical, "logical": logical, "nullable": c.max_definition_level > 0, "datatype": datatype})
+            fields.append({"name": c.name, "physical": physical, "logical": logical, "nullable": c.max_definition_level > 0, "datatype": datatype, "empty": _empty(meta, i)})
         return fields
 
     return read
@@ -646,15 +664,36 @@ def _name(rel: str) -> str:
 
 
 class _Union:
-    """G4: the columns of the footers read so far, compatible or not. The first hindering observation halts."""
+    """G4 and E1 to E4: the columns of the footers read so far, compatible or not. The first hindering observation halts.
+
+    A column in a file is typed (``empty`` False), empty (True: every value null, so its Parquet type says
+    nothing) or unproven (None: the footer has no statistic). Two different types collide: both typed is a
+    conflict (blocked); one unproven is a missing statistic (incomplete); an empty one yields to the other."""
 
     def __init__(self) -> None:
-        self.first: dict[str, tuple[str, dict[str, Any]]] = {}  # column -> (first file that has it, its field)
+        self.kinds: dict[str, dict[tuple[str, str | None], dict[bool | None, str]]] = {}  # column -> type -> state -> first file
+        self.typed: dict[str, dict[str, Any]] = {}  # column -> its field in the first file where it is not empty
+        self.order: list[str] = []
         self.present: dict[str, int] = {}
+        self.empty: dict[str, int] = {}
         self.nullable: dict[str, set[bool]] = {}
         self.lower: dict[str, str] = {}
         self.shared: set[str] | None = None
         self.read = 0
+
+    def _collide(self, name: str, file: str, field: dict[str, Any]) -> None:
+        own, state = (field["physical"], field["logical"]), field["empty"]
+        others = [(t, states) for t, states in self.kinds[name].items() if t != own]
+        if state is False:
+            for t, states in others:
+                if False in states:
+                    a, b = {"type": _type_name(*t), "file": shown(states[False])}, {"type": _type_name(*own), "file": shown(file)}
+                    raise _Halt("blocked", f"schema conflict: column {withheld(name)} is {_type(*t)} in {shown(states[False])} and {_type(*own)} in {shown(file)}", [{"column": shown_name(name), "a": a, "b": b}])
+        for t, states in others:
+            if state is None or None in states:
+                lacking = file if state is None else states[None]
+                other = next(iter(states.values()))
+                raise _Halt("incomplete", f"statistics missing: column {withheld(name)} has no null count in {shown(lacking)}, and its type collides: {_type(*t)} in {shown(other)} and {_type(*own)} in {shown(file)}")
 
     def add(self, file: str, fields: list[dict[str, Any]]) -> None:
         names = {f["name"] for f in fields}
@@ -665,27 +704,46 @@ class _Union:
             name = f["name"]
             if self.lower.setdefault(name.lower(), name) != name:
                 raise _Halt("blocked", f"name conflict: column {withheld(name)} differs only in case from a column of another file ({shown(file)})")
-            if name in self.first:
-                where, kept = self.first[name]
-                if (f["physical"], f["logical"]) != (kept["physical"], kept["logical"]):
-                    raise _Halt("blocked", f"schema conflict: column {withheld(name)} is {_type(kept)} in {shown(where)} and {_type(f)} in {shown(file)}")
-            else:
-                self.first[name] = (file, f)
+            if name not in self.kinds:
+                self.kinds[name] = {}
+                self.order.append(name)
+            self._collide(name, file, f)
+            self.kinds[name].setdefault((f["physical"], f["logical"]), {}).setdefault(f["empty"], file)
+            if f["empty"] is not True:
+                self.typed.setdefault(name, f)
             self.present[name] = self.present.get(name, 0) + 1
+            self.empty[name] = self.empty.get(name, 0) + (f["empty"] is True)
             self.nullable.setdefault(name, set()).add(f["nullable"])
         self.read += 1
 
     def fields(self) -> list[dict[str, Any]]:
-        """The union: the order of the first footer, then of first appearance; a missing column is nullable."""
+        """The union: the order of the first footer, then of first appearance. A missing or an empty column is
+        nullable; a column empty wherever it is present has no type (E3)."""
         out = []
-        for name, (_, f) in self.first.items():
-            missing = self.read - self.present[name]
-            out.append({**f, "nullable": True if missing or len(self.nullable[name]) > 1 else f["nullable"], "missing_in": missing})
+        for name in self.order:
+            missing, empty = self.read - self.present[name], self.empty[name]
+            nullable = bool(missing or empty or len(self.nullable[name]) > 1)
+            f = self.typed.get(name)
+            if f is None:
+                typed: dict[str, Any] = {"name": name, "physical": None, "logical": None, "nullable": True, "datatype": None}
+            else:
+                typed = {k: f[k] for k in FIELD_KEYS} | {"nullable": nullable or f["nullable"]}
+            out.append(typed | {"missing_in": missing, "empty_in": empty, "unknown": f is None})
         return out
 
 
-def _type(field: dict[str, Any]) -> str:
-    return f"{field['physical']} {field['logical'] or 'without annotation'}"
+def _type(physical: str, logical: str | None) -> str:
+    return f"{physical} {logical or 'without annotation'}"
+
+
+def _type_name(physical: str, logical: str | None) -> str:
+    """The type as a structured finding names it: the physical type, then the annotation when there is one."""
+    return f"{physical} {logical}" if logical else physical
+
+
+def shown_name(name: str) -> str:
+    """A column name in a structured field: a name outside the plain alphabet stays withheld (N3, S1)."""
+    return name if LISTING_NAME.fullmatch(name) else "<name withheld>"
 
 
 def _sample_indices(total: int, wanted: int) -> list[int]:
@@ -767,6 +825,8 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
                 files, keys = await _enumerate(store, rel, len(segments), objs, dirs, budget, concurrency, max_depth, local, pydala=as_format == "pydala")
         for done, (file, obj) in enumerate(files, start=1):
             own = await _schema(store, file, obj, keys, budget, limits["max_footer_bytes"], cast(Callable[..., Any], decoder))
+            if as_format != "parquet-group":  # only a group reads emptiness: any other kind compares its schemas exactly
+                own = [{k: v for k, v in f.items() if k != "empty"} for f in own]
             emit("checked", done=done, total=len(files), calls=budget.calls)
             if as_format == "parquet-group":
                 union.add(file, own)
@@ -779,11 +839,11 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
     except _Halt as h:
         finding.update(status=h.status, reason=h.reason, partition_keys=[], files=[], fields=[])
         if as_format == "parquet-group":
-            finding["sample"] = None
+            finding.update(sample=None, conflicts=h.conflicts)
     else:
         finding.update(status="verified", reason=None, partition_keys=keys, files=paths if as_format in TABLES else [f for f, _ in files], fields=fields)
         if as_format == "parquet-group":
-            finding["sample"] = None
+            finding.update(sample=None, conflicts=[])
             if len(files) < selected:  # G5: the files read describe themselves and bind nothing
                 finding.update(status="sampled", reason=f"sample: {len(files)} of {selected} files read", sample={"read": len(files), "of": selected})
         if binding is not None:
@@ -802,7 +862,7 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     if type(doc.get("version")) is not int:
         raise ValueError("finding needs an integer version")
     version = doc["version"]
-    exact_keys(doc, FINDING_KEYS + (("binding",) if version == 2 else ()), ("sample",) if version == 2 else (), "finding")
+    exact_keys(doc, FINDING_KEYS + (("binding",) if version == 2 else ()), ("sample", "conflicts") if version == 2 else (), "finding")
     if version not in (1, 2) or expect(doc, "type", str) != "inspection":
         raise ValueError("unsupported finding version or type")
     expect(doc, "generated", str)
@@ -814,8 +874,8 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("finding needs a supported kind and a valid dataset name")
     if not safe_path(path, directory=kind != "file") or (kind == "file" and not path.lower().endswith(".parquet")):
         raise ValueError("finding path does not fit its kind")
-    if "sample" in doc and kind != "parquet-group":
-        raise ValueError("only a finding of a Parquet group carries sample")
+    if ("sample" in doc or "conflicts" in doc) and kind != "parquet-group":
+        raise ValueError("only a finding of a Parquet group carries sample and conflicts")
     status = expect(doc, "status", str)
     if status == "sampled":
         raise ValueError("a sampled finding describes only the files read and binds nothing: it is not valid offline and not exportable")
@@ -823,6 +883,7 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("finding status must be verified, blocked or incomplete")
     if doc.get("sample") is not None:
         raise ValueError("only a sampled finding carries a sample")
+    _check_conflicts(doc.get("conflicts", []), status)
     reason = expect(doc, "reason", str, none=True)
     if (status == "verified") != (reason is None):
         raise ValueError("only a verified finding has no reason")
@@ -936,23 +997,46 @@ def _check_ducklake_binding(doc: dict[str, Any], path: str, files: list[str], ke
     return doc
 
 
+def _check_conflicts(conflicts: Any, status: str) -> None:
+    """S1: only a blocked finding names a type conflict, each with its column and both sides: a type and a file."""
+    if not isinstance(conflicts, list) or (conflicts and status != "blocked"):
+        raise ValueError("conflicts is a list, and only a blocked finding has entries")
+    for c in conflicts:
+        exact_keys(c, ("column", "a", "b"), (), "conflict")
+        expect(c, "column", str)
+        for side in ("a", "b"):
+            exact_keys(c[side], ("type", "file"), (), "conflict side")
+            expect(c[side], "type", str)
+            expect(c[side], "file", str)
+
+
 def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str, read: int) -> None:
     """``read`` is the number of files the columns were read from; a Parquet group counts the files that miss
-    each column (``missing_in``, G5), and a finding of 0.3.x without it has none missing."""
+    each column (``missing_in``, G5) and the files where it is empty (``empty_in``, E2), and a column empty
+    wherever it is present is ``unknown`` and has no type (E3). A finding of 0.4.0 or earlier has none of these."""
     names: set[str] = set()
     for f in fields:
-        exact_keys(f, FIELD_KEYS, ("missing_in",) if kind == "parquet-group" else (), "field")
+        exact_keys(f, FIELD_KEYS, ("missing_in", "empty_in", "unknown") if kind == "parquet-group" else (), "field")
         column = expect(f, "name", str)
-        physical, datatype = expect(f, "physical", str), expect(f, "datatype", str)
+        unknown = expect(f, "unknown", bool) if "unknown" in f else False
+        physical, datatype = expect(f, "physical", str, none=unknown), expect(f, "datatype", str, none=unknown)
         logical = expect(f, "logical", str, none=True)
         nullable = expect(f, "nullable", bool)
+        missing = 0
         if "missing_in" in f:
             missing = expect(f, "missing_in", int)
             if not 0 <= missing < read or (missing > 0 and not nullable):
                 raise ValueError("missing_in is smaller than the number of files read, and above zero only for a nullable column")
+        empty = expect(f, "empty_in", int) if "empty_in" in f else 0
+        if not 0 <= empty <= read - missing or (empty > 0 and not nullable) or (empty == read - missing) != unknown:
+            raise ValueError("empty_in counts files that have the column, only a nullable column is empty somewhere, and a column is unknown exactly when it is empty wherever it is present")
+        if unknown and (physical is not None or logical is not None or datatype is not None):
+            raise ValueError("an unknown column has no type")
         if unbindable_name(column) is not None or column.lower() in names or (kind not in TABLES and column.lower() in {k.lower() for k in keys}):
             raise ValueError("field names must be text without control characters or a signature, be unique and not repeat a partition key")  # a table's partition columns are table columns
         names.add(column.lower())
+        if unknown:
+            continue
         if kind in TABLES:
             if logical is not None or TABLE_TYPES[kind].map_datatype(physical) != datatype:
                 raise ValueError(f"field {column!r}: datatype does not follow from its table type")

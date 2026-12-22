@@ -65,6 +65,7 @@ def legacy(inv: dict, root: Path) -> dict:
     for c in old["candidates"]:
         if c["kind"] == "file-group":
             c.pop("format", None)
+            c.pop("name_families", None)
             c["evidence"] = c["evidence"][:1]
         candidates.append(c)
     have = {c["path"] for c in candidates}
@@ -114,7 +115,7 @@ def test_a_column_missing_in_one_file_is_in_the_union_and_nullable(lake):
     fields = by_name(found)
     assert list(fields) == ["orderNumber", "value", "487", "note"]
     assert (fields["note"]["nullable"], fields["note"]["missing_in"]) == (True, 1) and fields["487"]["datatype"] == "Float"
-    assert fields["orderNumber"] | {"missing_in": 0} == {"name": "orderNumber", "physical": "INT64", "logical": None, "nullable": False, "datatype": "Integer", "missing_in": 0}
+    assert fields["orderNumber"] | {"missing_in": 0} == {"name": "orderNumber", "physical": "INT64", "logical": None, "nullable": False, "datatype": "Integer", "missing_in": 0, "empty_in": 0, "unknown": False}
     validate_finding(found)
 
 

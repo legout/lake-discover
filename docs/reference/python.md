@@ -144,7 +144,7 @@ For option meanings, valid names, roots and budgets, see the [CLI reference](cli
 
 These modes produce a version 2 finding with exact sorted file paths and a Parquet root binding. An optional `max_metadata_bytes` defaults to 64 MiB; these modes read no metadata objects. `export_ossie` validates v1 and v2 findings offline and emits logical names, not an executable physical binding.
 
-For a Parquet group, two keywords narrow and sample the check. Unreleased development state: `files=` and `sample=` are not in the 0.3.1 package, whose `inspect()` raises `TypeError` for them; use a checkout (`uv run --locked`). The same holds for the `sampled` status, `missing_in` and column names kept as written.
+For a Parquet group, two keywords narrow and sample the check. Unreleased development state: `files=` and `sample=` are not in the 0.3.1 package, whose `inspect()` raises `TypeError` for them; use a checkout (`uv run --locked`). The same holds for the `sampled` status, `missing_in`, `empty_in`, `unknown`, `conflicts`, `name_families` and column names kept as written.
 
 ```python
 finding = await inspect(
@@ -156,7 +156,7 @@ finding = await inspect(
 - `files` is a case-sensitive glob on the file names without their path; at least two files must match, otherwise the finding is `blocked` without any footer access.
 - `sample` is an integer from 2 to 1000: that many files, spread over the selection sorted by path with the first and the last included, are read instead of all. A `sample` of at least the number of selected files reads all of them.
 - An empty or non-string `files`, a `sample` outside 2 to 1000 or of another type (`bool` and `float` included), either keyword with another `as_format`, and a selection that is no pure group (for example a candidate path that is a member of a name family, or a folder with a foreign entry in an inventory made by this version) raise `ValueError` before any storage access. Only an inventory made by 0.3.1 or earlier gets a fresh listing for a group without the marker; the [CLI reference](cli.md#old-inventories) describes both cases.
-- The finding has `status` `verified`, `sampled`, `blocked` or `incomplete`, and the keys `reason`, `binding`, `files`, `fields` and `sample`. Every field carries `missing_in`. A `sampled` finding has `binding: None`, `sample: {"read": N, "of": M}` and the files and union schema of the files read; it is refused by `export_ossie` with `ValueError`. Only `verified` is exported. The [documents reference](documents.md#explicit-groups-version-2) lists the keys and the offline validation rules.
+- The finding has `status` `verified`, `sampled`, `blocked` or `incomplete`, and the keys `reason`, `binding`, `files`, `fields` and `sample`. Every field carries `missing_in`, `empty_in` and `unknown`, and the finding carries `conflicts` (empty unless a type conflict blocked it; unreleased, spec 0006: a column that is empty in a file does not conflict with a typed one, and `export_ossie` refuses a column that is empty in every file read and names it). A `sampled` finding has `binding: None`, `sample: {"read": N, "of": M}` and the files and union schema of the files read; it is refused by `export_ossie` with `ValueError`. Only `verified` is exported. The [documents reference](documents.md#explicit-groups-version-2) lists the keys and the offline validation rules.
 
 The CLI writes the same document as `inspect` for the same arguments, apart from `generated` and `used`.
 
