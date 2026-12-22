@@ -53,6 +53,8 @@ Jeder Schritt setzt den Nachweis des vorherigen voraus. Ein Verantwortlicher je 
 
 **Grenzen:** Drei Bereiche je gelesener Datei; keine automatische Budgeterhöhung; keine Zusage von Kosten oder Laufzeit.
 
+**Nachweis (22.12.2026):** Umgesetzt in `71540fd` durch einen Orca-Worker (Claude Code, `claude-sonnet-5-5`), Reviewer `gpt-6.3-astra` und Verifier `gpt-6.1-terra`. `tests/test_selection.py` (47 Tests) deckt die Abnahme 2 bis 12 ab: voller Lesen, Stichprobenindizes, Vereinigungsschema mit `missing_in`, vier Status, Minimum an Treffern, Fremdeintrag, Familienmitglied mit neuem und altem Inventar, Offline-Validierung, Export, PyDala und Hive unverändert. Suite unter `tests/sandbox.sh`: 390 bestanden. Drei Review-Befunde: die Offline-Validierung akzeptierte eine nachweislich leere Schnittmenge (behoben), ungültige Optionen wurden erst nach Inventar-I/O erkannt (behoben), und alte Inventare mit nur einem Ordner mit Fremdeintrag sind von neuen nicht unterscheidbar (Owner-Entscheid: Exit 2 akzeptieren und dokumentieren; Spezifikation Revision 5). Beide Korrekturen bestanden das Delta-Re-Review, die Verifikation endete mit „verified“. Nicht gepusht.
+
 ### M20 · Begriffe, Doku, Notebook, Prüfung am echten See
 
 **Ergebnis:** Die Begriffe stehen im Glossar, die Doku beschreibt das neue Verhalten, und das Notebook zeigt den Weg von der Vorschau zum Export.
