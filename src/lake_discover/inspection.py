@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import fnmatch
 import json
+import os
 import re
 import struct
 from collections.abc import Callable
@@ -835,6 +836,26 @@ def _sample_indices(total: int, wanted: int) -> list[int]:
     return [i * (total - 1) // (wanted - 1) for i in range(wanted)]
 
 
+def _hidden(local: Path | None, rel: str, objs: list[dict[str, Any]], dirs: list[str], pattern: str | None) -> None:
+    """0009 B3: the store does not list a file whose name ends in ``#`` and digits (object_store takes it for a partial upload),
+    but DuckDB reads it when a glob matches. A bound export must never read a file that was not checked, so a local group is
+    blocked when such an entry matches the glob the bound source will carry (``*.parquet`` for the whole group). An entry that
+    matches no glob of the selection changes nothing; a remote store lists what it holds, so nothing is compared there. The
+    name is never echoed."""
+    if local is None:
+        return
+    try:
+        with os.scandir(local / rel) as entries:
+            real = {e.name for e in entries}
+    except OSError as e:
+        raise _Halt("incomplete", f"the directory {shown(rel) or '.'} could not be read to compare it with the listing ({type(e).__name__})") from e
+    listed = {o["name"] for o in objs} | {d[:-1] for d in dirs}
+    glob = pattern or "*.parquet"
+    unlisted = sorted(name for name in real - listed if fnmatch.fnmatchcase(name, glob))
+    if unlisted:
+        raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: {len(unlisted)} entr{'y' if len(unlisted) == 1 else 'ies'} of the directory, not listed by the store (a name ending in # and digits), match the glob that a bound source reads; remove or rename them, or choose another selection")
+
+
 async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name: str, limits: dict[str, Any], decoder: Callable[..., Any] | None, as_format: str | None = None, metadata_path: str | None = None, catalog: Path | None = None, schema: str | None = None, table: str | None = None, pattern: str | None = None, sample: int | None = None, widen: str | None = None) -> dict[str, Any]:
     """One selection: Parquet files, a Hive dataset or an explicit group through their footer ranges, a Delta
     table through its log alone (``decoder`` is then the checkpoint decoder instead of the footer decoder), an
@@ -893,6 +914,7 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
                         raise _Halt("blocked", f"layout conflict at {where}: foreign entry {withheld(foreign[0])} beside the Parquet files; a group holds only Parquet files")
                     if len(data) < 2:
                         raise _Halt("blocked", f"layout conflict at {where}: a group needs at least two direct Parquet files")
+                    _hidden(local, rel, objs, dirs, pattern)
                     if pattern is not None:
                         data = [o for o in data if fnmatch.fnmatchcase(o["name"], pattern)]
                         if len(data) < 2:
@@ -969,8 +991,8 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("finding path does not fit its kind")
     if ("sample" in doc or "conflicts" in doc or "widened" in doc or "selection" in doc) and kind != "parquet-group":
         raise ValueError("only a finding of a Parquet group carries sample, conflicts, widened and selection")
-    if "selection" in doc and expect(doc, "selection", str, none=True) == "":
-        raise ValueError("selection is the glob of the files selected, or null for the whole group")
+    if "selection" in doc and (expect(doc, "selection", str, none=True) == "" or (doc["selection"] is not None and unbindable_name(doc["selection"]) is not None)):
+        raise ValueError("selection is the glob of the files selected, or null for the whole group, without control characters or a signature")  # never echoed: it is input
     status = expect(doc, "status", str)
     if status == "sampled":
         raise ValueError("a sampled finding describes only the files read and binds nothing: it is not valid offline and not exportable")
@@ -1207,6 +1229,8 @@ def check_group_options(as_format: str | None, files: str | None, sample: int | 
         raise ValueError('widen is only allowed as "string" and with as_format parquet-group')  # W1
     if files is not None and (not isinstance(files, str) or not files):
         raise ValueError("files must be a non-empty glob for the file names")
+    if files is not None and unbindable_name(files) is not None:
+        raise ValueError("files must not hold control characters, more than 1024 characters or a signature (it is stored in the finding)")  # never echoed: it is input
     if sample is not None and (type(sample) is not int or not 2 <= sample <= MAX_SAMPLE):
         raise ValueError(f"sample must be an integer from 2 to {MAX_SAMPLE}")
 

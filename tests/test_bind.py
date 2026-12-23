@@ -309,7 +309,7 @@ def test_a_file_name_with_a_backslash_is_refused_because_the_glob_skips_it(name)
     refused(doc(selection="a*", files=["g/a1.parquet", f"g/{name}"]))
 
 
-@pytest.mark.parametrize("root, path", [("/lake*", "g/"), ("/la?ke", "g/"), ("/lake[1]", "g/"), ("/lake", "g*/"), ("/lake", "g/h?/"), ("/lake", "g[1]/"), ("/lake", "*/")])
+@pytest.mark.parametrize("root, path", [("/lake*", "g/"), ("/la?ke", "g/"), ("/lake[1]", "g/"), ("/lake", "g*/"), ("/lake", "g/h?/"), ("/lake", "g[1]/"), ("/lake", "*/"), ("/la\\ke", "g/"), ("/lake", "g\\h/")])
 def test_glob_characters_in_the_root_or_the_path_are_refused(root, path):
     prefix = "" if path == "." else path
     refused(doc(root=root, path=path, binding={"format": "parquet", "path": path}, files=[prefix + "a1.parquet", prefix + "a2.parquet"]))
@@ -399,7 +399,7 @@ def test_a_double_beside_an_empty_int64_is_refused_and_one_wrong_entry_among_goo
         ("INT32", "INTEGER(32,true)", "Integer", ["INT32"]),
         ("DOUBLE", None, "Float", ["DOUBLE"]),
         ("BYTE_ARRAY", "STRING", "String", ["DOUBLE"]),  # a string column reads any empty neighbour: its values stay as they were
-        ("BYTE_ARRAY", "STRING", "String", ["BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY(6) DECIMAL(12,2)", "INT64"]),
+        ("BYTE_ARRAY", "STRING", "String", ["BYTE_ARRAY STRING", "FIXED_LEN_BYTE_ARRAY(6) DECIMAL(12,2)", "INT64"]),
     ],
 )
 def test_an_empty_type_equal_to_the_column_type_or_a_string_column_is_accepted(physical, logical, datatype, types):
@@ -407,9 +407,9 @@ def test_an_empty_type_equal_to_the_column_type_or_a_string_column_is_accepted(p
     assert source(model) == "read_parquet('/lake/g/*.parquet')"
 
 
-def test_an_empty_file_without_a_recorded_type_beside_a_typed_column_is_refused_but_a_string_column_needs_none():
+def test_an_empty_file_without_a_recorded_type_is_refused_beside_any_column():
     refused(with_e(doc(), "INT64", None, "Integer", 1))  # an older finding: nothing proves the empty file reads losslessly
-    assert export_ossie([with_e(doc(), "BYTE_ARRAY", "STRING", "String", 1)], model="m", bind=True)
+    refused(with_e(doc(), "BYTE_ARRAY", "STRING", "String", 1))  # not even beside a string: the file may be a UUID or a JSON
 
 
 def test_a_column_that_is_left_out_as_unknown_needs_no_type_check():
@@ -559,3 +559,201 @@ def test_the_help_says_that_bind_discloses_the_root(capsys):
     code, out, _ = run_cli(capsys, "export", "--help")
     flat = " ".join(out.split())
     assert code == 0 and "--bind" in flat and "discloses the root" in flat and "s3://bucket/prefix" in flat
+
+
+# --- review 1: a file the store does not list, that the bound glob reads ---------------------------------------------
+
+
+def hidden_lake(root):
+    """``g/a1.parquet``, ``g/a2.parquet`` and ``g/a1.parquet#1``: the file system holds three, the store lists two (a name
+    ending in ``#`` and digits is a partial upload to object_store)."""
+    for stem in ("a1.parquet", "a2.parquet", "a1.parquet#1"):
+        put(root / f"g/{stem}", INTS)
+    return asyncio.run(scan(str(root)))
+
+
+def test_duckdb_reads_the_hidden_file_that_the_listing_omits(lake, duck):
+    hidden_lake(lake)
+    assert names(read(duck, f"read_parquet('{lake}/g/a*')", "id", "filename")) == ["a1.parquet", "a1.parquet#1", "a2.parquet"]  # the oracle
+    assert names(read(duck, f"read_parquet('{lake}/g/*.parquet')", "id", "filename")) == ["a1.parquet", "a2.parquet"]
+
+
+def test_a_selection_that_a_hidden_file_matches_is_blocked_and_one_that_it_does_not_match_is_verified(lake):
+    inv = hidden_lake(lake)
+    blocked = group(lake, inv, files="a*")
+    assert blocked["status"] == "blocked" and blocked["files"] == [] and blocked["binding"] is None
+    assert "not listed" in blocked["reason"] and "a1.parquet#1" not in blocked["reason"]  # the name is not echoed
+    whole = group(lake, inv)
+    assert whole["status"] == "verified" and whole["files"] == ["g/a1.parquet", "g/a2.parquet"]  # *.parquet does not read it
+    assert group(lake, inv, files="*.parquet")["status"] == "verified"
+
+
+def test_a_hidden_file_that_no_selection_reads_changes_nothing(lake):
+    put(lake / "g/a1.parquet", INTS)
+    put(lake / "g/a2.parquet", INTS)
+    put(lake / "g/b1.parquet#7", INTS)
+    inv = asyncio.run(scan(str(lake)))
+    found = group(lake, inv, files="a*")
+    assert found["status"] == "verified" and found["files"] == ["g/a1.parquet", "g/a2.parquet"]
+
+
+# --- review 2: what DuckDB reads is not always what the finding calls it ----------------------------------------------
+
+
+D = __import__("decimal").Decimal
+
+
+def write_e(path, kind, nulls=False):
+    """One file ``id`` and ``E`` of a named kind (all null if asked), with the footer notation the case names."""
+    arrays = {
+        "double": (pa.float64(), [1.5, 2.5]), "decimal40": (pa.decimal256(40, 2), [D("123456789012345678901234567890123456.99"), D("-1")]),
+        "decimal20": (pa.decimal128(20, 2), [D("123456789012345678.99"), D("-1")]), "ts_ns": (pa.timestamp("ns"), [1577840523456789123, 0]),
+        "date": (pa.date32(), [__import__("datetime").date(2020, 2, 29), __import__("datetime").date(1900, 1, 1)]), "bool": (pa.bool_(), [True, False]),
+        "string": (pa.string(), ["x", "y"]), "int64": (pa.int64(), [2**60 + 1, 5]),
+        "binary": (pa.binary(), [b"a", b"\xff"]), "fixed": (pa.binary(6), [b"a" * 6, b"b" * 6]), "uuid": (pa.uuid(), [b"a" * 16, b"b" * 16]), "json": (pa.json_(), ["1", "[2]"]),
+    }
+    t, vals = arrays[kind]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"id": ID, "E": pa.array([None, None], t) if nulls else pa.array(vals, t)}), path, **({"store_decimal_as_integer": True} if kind == "decimal9" else {}))
+
+
+def test_a_decimal_above_38_digits_is_read_as_a_double_and_the_bound_export_is_refused(lake, duck):
+    write_e(lake / "g/a.parquet", "decimal40")
+    inv = asyncio.run(scan(str(lake)))
+    found = asyncio.run(inspect(str(lake), inv, path="g/a.parquet", name="a"))
+    assert found["status"] == "verified" and column(found)["logical"] == "DECIMAL(40,2)"
+    assert duck.execute(f"SELECT typeof(E) FROM read_parquet('{lake}/g/a.parquet')").fetchone()[0] == "DOUBLE"  # the oracle: precision is gone
+    with pytest.raises(ValueError, match="DuckDB"):
+        export_ossie([found], model="m", bind=True)
+    assert export_ossie([found], model="m")  # unbound: nothing changed
+
+
+def test_a_decimal_above_38_digits_in_a_group_is_refused_too(lake):
+    write_e(lake / "g/a.parquet", "decimal40")
+    write_e(lake / "g/b.parquet", "decimal40")
+    found = group(lake, asyncio.run(scan(str(lake))))
+    assert found["status"] == "verified"
+    with pytest.raises(ValueError, match="DuckDB"):
+        export_ossie([found], model="m", bind=True)
+
+
+@pytest.mark.parametrize("kind", ["decimal20", "ts_ns", "date", "bool", "int64", "double"])
+def test_a_type_that_duckdb_reads_exactly_binds(lake, duck, kind):
+    write_e(lake / "g/a.parquet", kind)
+    write_e(lake / "g/b.parquet", kind)
+    found = group(lake, asyncio.run(scan(str(lake))))
+    rows = duck.execute(f"SELECT CAST(E AS VARCHAR) FROM {source(export_ossie([found], model='m', bind=True))[:-1]}, union_by_name=true) ORDER BY id, 1").fetchall()
+    assert len(rows) == 4 and all(r[0] is not None for r in rows)
+
+
+@pytest.mark.parametrize(
+    "empty, lossless",
+    [
+        ("double", True), ("decimal40", True), ("decimal20", True), ("ts_ns", True), ("date", True), ("bool", True), ("int64", True), ("string", True),
+        ("binary", False), ("fixed", False), ("uuid", False), ("json", False),
+    ],
+)
+def test_a_string_column_beside_an_empty_file_binds_exactly_when_duckdb_keeps_its_values(lake, duck, empty, lossless):
+    write_e(lake / "g/a.parquet", "string")
+    write_e(lake / "g/b.parquet", empty, nulls=True)
+    found = group(lake, asyncio.run(scan(str(lake))))
+    assert found["status"] == "verified" and column(found)["datatype"] == "String"
+    try:  # the oracle: the strings come back as strings, and the empty file adds only nulls
+        rows = duck.execute(f"SELECT E, typeof(E) FROM read_parquet('{lake}/g/*.parquet', union_by_name=true) ORDER BY E NULLS LAST").fetchall()
+        kept = [r[0] for r in rows] == ["x", "y", None, None] and {r[1] for r in rows} == {"VARCHAR"}
+    except Exception:
+        kept = False
+    assert kept is lossless
+    if lossless:
+        assert export_ossie([found], model="m", bind=True)
+    else:
+        with pytest.raises(ValueError, match="DuckDB"):
+            export_ossie([found], model="m", bind=True)
+        assert export_ossie([found], model="m")
+
+
+def test_a_decimal_stored_as_an_integer_beside_a_string_is_read_as_before(lake, duck):
+    put(lake / "g/a.parquet", STRINGS)
+    pq.write_table(pa.table({"id": ID, "E": pa.array([None, None], pa.decimal128(9, 2))}), lake / "g/b.parquet", store_decimal_as_integer=True)
+    found = group(lake, asyncio.run(scan(str(lake))))
+    assert column(found)["empty_types"] == ["INT32 DECIMAL(9,2)"]
+    assert export_ossie([found], model="m", bind=True)
+    assert [r[0] for r in duck.execute(f"SELECT E FROM read_parquet('{lake}/g/*.parquet', union_by_name=true) ORDER BY E NULLS LAST").fetchall()] == ["x", "y", None, None]
+
+
+def test_an_empty_type_that_is_not_released_is_refused_beside_a_string_even_in_forged_form():
+    for t in ("BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY(16) UUID", "BYTE_ARRAY JSON", "FIXED_LEN_BYTE_ARRAY(6)", "BYTE_ARRAY ENUM", "BYTE_ARRAY DECIMAL(12,2)", "INT64 TIME(isAdjustedToUTC=true,unit=MICROS)"):
+        refused(with_e(doc(), "BYTE_ARRAY", "STRING", "String", 1, [t]), match="DuckDB")
+
+
+@pytest.mark.parametrize("physical, logical", [("INT64", "TIME(isAdjustedToUTC=true,unit=MICROS)"), ("BYTE_ARRAY", "DECIMAL(12,2)"), ("FIXED_LEN_BYTE_ARRAY(17)", "DECIMAL(40,2)")])
+def test_a_column_type_that_duckdb_does_not_read_as_the_finding_names_it_is_refused(physical, logical):
+    datatype = "Time" if "TIME" in logical else "Decimal"
+    refused(with_e(doc(), physical, logical, datatype, 0), match="DuckDB")
+
+
+# --- review 3: a signature in a selection is never stored, shown or accepted --------------------------------------------
+
+SIGNED = "a?X-Amz-Signature=deadbeef0123*"
+
+
+def test_a_signed_pattern_is_refused_before_any_access_and_never_echoed(lake):
+    inv = files(lake, a1=INTS, a2=INTS)
+    with pytest.raises(ValueError) as caught:
+        group(lake, inv, files=SIGNED)
+    assert "deadbeef" not in str(caught.value)
+    with pytest.raises(ValueError) as caught:
+        group(lake, inv, files="a\x01*")  # a control character as in a name (spec 0005 N1)
+    assert "\x01" not in str(caught.value)
+
+
+def test_the_command_line_refuses_a_signed_pattern_without_output(lake, tmp_path_factory, capsys):
+    inv = files(lake, a1=INTS, a2=INTS)
+    work = tmp_path_factory.mktemp("work")
+    inv_file = work / "inv.json"
+    inv_file.write_text(__import__("json").dumps(inv))
+    out = work / "f.yaml"
+    code, stdout, err = run_cli(capsys, "inspect", str(lake), str(inv_file), "--path", "g/", "--name", "g", "--as", "parquet-group", "--files", SIGNED, "--out", str(out))
+    assert code == 2 and "deadbeef" not in stdout + err and not out.exists()
+
+
+def test_a_signed_selection_in_a_finding_is_refused_offline_without_echo_bound_or_not():
+    for options in ({}, {"bind": True}):
+        with pytest.raises(ValueError) as caught:
+            export_ossie([doc(selection=SIGNED, files=["g/a1.parquet", "g/a2.parquet"])], model="m", **options)
+        assert "deadbeef" not in str(caught.value) and "Signature" not in str(caught.value)
+    with pytest.raises(ValueError):
+        validate_finding(doc(selection=SIGNED))
+
+
+@pytest.mark.parametrize("glob", ["a/**secretXYZ", "a[secretXYZ]*", "a\\secretXYZ*"])
+def test_a_refused_glob_is_not_echoed(glob):
+    with pytest.raises(ValueError) as caught:
+        export_ossie([doc(selection=glob, files=["g/a1.parquet", "g/a2.parquet"])], model="m", bind=True)
+    assert "secretXYZ" not in str(caught.value)
+
+
+# --- a backslash: refused where DuckDB's glob would misread it, allowed where the path is exact --------------------------
+
+
+def test_a_single_file_with_a_backslash_in_its_name_binds_because_duckdb_reads_an_exact_path(lake, duck):
+    put(lake / "g/w\\v.parquet", INTS)
+    found = asyncio.run(inspect(str(lake), asyncio.run(scan(str(lake))), path="g/w\\v.parquet", name="w"))
+    assert found["status"] == "verified"
+    bound = source(export_ossie([found], model="m", bind=True))
+    assert bound == f"read_parquet('{lake}/g/w\\v.parquet')"
+    assert names(read(duck, bound, "id", "filename")) == ["w\\v.parquet"]
+
+
+def test_a_single_file_in_a_directory_with_a_backslash_binds_and_a_group_there_does_not(lake, duck):
+    put(lake / "d\\e/a.parquet", INTS)
+    put(lake / "d\\e/b.parquet", INTS)
+    inv = asyncio.run(scan(str(lake)))
+    one = asyncio.run(inspect(str(lake), inv, path="d\\e/a.parquet", name="a"))
+    assert names(read(duck, source(export_ossie([one], model="m", bind=True)), "id", "filename")) == ["a.parquet"]
+    with pytest.raises(Exception):  # the oracle: a glob in such a directory finds nothing
+        duck.execute(f"SELECT * FROM read_parquet('{lake}/d\\e/*.parquet')").fetchall()
+    both = asyncio.run(inspect(str(lake), inv, path="d\\e/", name="g", as_format="parquet-group"))
+    assert both["status"] == "verified"
+    with pytest.raises(ValueError, match="glob"):
+        export_ossie([both], model="m", bind=True)

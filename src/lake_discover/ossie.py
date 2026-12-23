@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from lake_discover._store import NAME
-from lake_discover.inspection import same_type, type_pair, validate_finding
+from lake_discover.inspection import map_datatype, same_type, type_pair, validate_finding
 
 OSSIE_VERSION = "0.3.0.dev0"  # Core spec revision the model targets; no promise for other versions
 
@@ -24,51 +24,85 @@ def ossie_name(name: str) -> str:
     return ("c" + derived if derived[0].isdigit() else derived)[:128]
 
 
-GLOB_CHARACTERS = "*?[]\\"  # what DuckDB's glob reads as a pattern (and the backslash, which it does not read like the check did)
+GLOB_CHARACTERS = "*?[]"  # what DuckDB's glob reads as a pattern
+# A backslash breaks a glob (a directory name holding one finds nothing, a file name holding one is skipped by `*`), but an
+# exact path with one is read as written (measured, DuckDB 2.0.1): so it is refused for a group and allowed for a single file.
 
 
-def _glob_free(text: str, what: str, name: str, store: str) -> None:
-    if any(c in text for c in GLOB_CHARACTERS) or (store == "s3" and "#" in text):
-        raise ValueError(f"cannot bind dataset {name!r}: its {what} holds a character that DuckDB reads as a glob (or, in S3, as a query); nothing is exported")
+def _glob_free(text: str, what: str, name: str, store: str, *, backslash: bool) -> None:
+    if any(c in text for c in GLOB_CHARACTERS) or (backslash and "\\" in text) or (store == "s3" and "#" in text):
+        raise ValueError(f"cannot bind dataset {name!r}: its {what} holds a character that DuckDB reads as a glob (or, in S3, as a query), or a backslash in front of a glob; nothing is exported")
 
 
 def bound_source(finding: dict[str, Any]) -> str:
     """0009 B2/B3/B4: ``read_parquet('<root>/<path>/<glob>')`` for a Parquet group or file of a local path or an S3 prefix,
     or ``ValueError`` when the files the finding names are not exactly what DuckDB would read from it. Only the root and
-    the path stand in it, never a connection (B4)."""
+    the path stand in it, never a connection (B4). No message echoes the glob, the root or the path: they are input."""
     name, kind, store = finding["name"], finding["kind"], finding["connection"]["store"]
     if kind not in ("file", "parquet-group"):
         raise ValueError(f"cannot bind dataset {name!r}: it is a {kind} dataset, and --bind binds only a Parquet file or a Parquet group; nothing is exported")
     if store not in ("file", "s3"):
         raise ValueError(f"cannot bind dataset {name!r}: --bind writes only a local path or s3://bucket/prefix as the root; nothing is exported")
     root, path = finding["root"], finding["path"]
-    _glob_free(root, "root", name, store)
-    _glob_free(path, "path", name, store)
+    exact = kind == "file"
+    _glob_free(root, "root", name, store, backslash=not exact)
+    _glob_free(path, "path", name, store, backslash=not exact)
     base = root.rstrip("/") + "/"
-    if kind == "file":
+    if exact:
         return "read_parquet('" + (base + path).replace("'", "''") + "')"
     if "selection" not in finding:
         raise ValueError(f"cannot bind dataset {name!r}: the finding does not record its selection (it is from before 0.5.0); inspect it again; nothing is exported")
     glob = finding["selection"] or "*.parquet"
     if "/" in glob or "**" in glob or any(c in glob for c in "[]\\") or (store == "s3" and any(c in glob for c in "?#")):
-        raise ValueError(f"cannot bind dataset {name!r}: the glob {glob!r} is not read by DuckDB as the check read it (only * and ? in a file name; in S3 no ?); nothing is exported")
+        raise ValueError(f"cannot bind dataset {name!r}: its glob is not read by DuckDB as the check read it (only * and ? in a file name; in S3 no ?); nothing is exported")
     stray = [f for f in finding["files"] if not fnmatch.fnmatchcase(f.rsplit("/", 1)[-1], glob) or "\\" in f]
     if stray:
-        raise ValueError(f"cannot bind dataset {name!r}: a file of the finding does not match the glob {glob!r} as DuckDB reads it (letter case, a backslash in the name); nothing is exported")
+        raise ValueError(f"cannot bind dataset {name!r}: a file of the finding does not match its glob as DuckDB reads it (letter case, a backslash in the name); nothing is exported")
     return "read_parquet('" + (base + ("" if path == "." else path) + glob).replace("'", "''") + "')"
 
 
+def _utc_time(logical: str | None) -> bool:
+    return logical is not None and logical.startswith("TIME(") and "isAdjustedToUTC=true" in logical
+
+
+def reads_exactly(physical: str, logical: str | None) -> bool:
+    """Only a type that was shown to come back from DuckDB 2.0.1 as the value and the type the finding names. Not shown, so
+    not allowed: a DECIMAL above 38 digits (a DOUBLE: ``2**60 + 1`` loses its last digit), a DECIMAL in a BYTE_ARRAY, and a TIME
+    adjusted to UTC (a TIMETZ, shifted to UTC). A unit of nanoseconds is shown (TIMESTAMP_NS, TIME_NS)."""
+    datatype = map_datatype(physical, logical)
+    if datatype == "Decimal":
+        return not physical.startswith("BYTE_ARRAY") and int((logical or "")[8:].split(",")[0]) <= 38
+    return datatype is not None and not _utc_time(logical)
+
+
+def reads_beside_a_string(physical: str, logical: str | None) -> bool:
+    """An empty file of this type does not change a string column that DuckDB reads next to it (measured: every type with an
+    Ossie datatype leaves the strings as they are, whatever its precision; an unannotated binary reads the strings as BLOB, a
+    UUID and a JSON fail). A DECIMAL in a BYTE_ARRAY and a TIME adjusted to UTC were not shown and stay out."""
+    datatype = map_datatype(physical, logical)
+    return datatype is not None and not _utc_time(logical) and not (datatype == "Decimal" and physical.startswith("BYTE_ARRAY"))
+
+
 def _lossless(finding: dict[str, Any], f: dict[str, Any]) -> None:
-    """0009 B3: DuckDB reads the files of a column under one type. An empty file of another type than a column that is not a
-    string could change what the values read as (a large INT64 beside an empty DOUBLE becomes a DOUBLE), so it is refused;
-    beside a string column an empty file of any type changes nothing. An older finding does not say what its empty files are."""
-    if not f.get("empty_in") or f["datatype"] == "String":
+    """0009 B3: DuckDB reads the files of a column under one type and gives back what the finding says only for a type shown to
+    do so. Two cases are refused: a column type DuckDB reads otherwise, and an empty file of another type than a column that
+    is not a string (a large INT64 beside an empty DOUBLE becomes a DOUBLE; beside a string only the types in
+    ``reads_beside_a_string``). An older finding does not say what its empty files are."""
+    where = f"column {f['name']!r} of dataset {finding['name']!r}"
+    own = (f["physical"], f["logical"])
+    if not reads_exactly(*own):
+        raise ValueError(f"cannot bind {where}: DuckDB does not read its type as the finding names it (a DECIMAL above 38 digits, a DECIMAL in a BYTE_ARRAY or a TIME adjusted to UTC); nothing is exported")
+    if not f.get("empty_in"):
         return
     if "empty_types" not in f:
-        raise ValueError(f"cannot bind column {f['name']!r} of dataset {finding['name']!r}: it is empty in some files and the finding does not record their types (inspect it again); nothing is exported")
-    own = (f["physical"], f["logical"])
-    if not all(same_type(type_pair(t), own) for t in f["empty_types"]):
-        raise ValueError(f"cannot bind column {f['name']!r} of dataset {finding['name']!r}: a file where it is empty has another type than the column, and DuckDB would read the values as that type; nothing is exported")
+        raise ValueError(f"cannot bind {where}: it is empty in some files and the finding does not record their types (inspect it again); nothing is exported")
+    types = [type_pair(t) for t in f["empty_types"]]
+    if f["datatype"] == "String":
+        fine = all(reads_beside_a_string(*t) for t in types)
+    else:
+        fine = all(same_type(t, own) for t in types)
+    if not fine:
+        raise ValueError(f"cannot bind {where}: a file where it is empty has a type with which DuckDB would read the values differently (another type, a binary, a UUID or a JSON); nothing is exported")
 
 
 def export_ossie(findings: list[dict[str, Any]], *, model: str, unknown: str = "error", bind: bool = False) -> dict[str, Any]:
@@ -98,6 +132,7 @@ def export_ossie(findings: list[dict[str, Any]], *, model: str, unknown: str = "
         if finding["name"].lower() in used:  # dataset names are unique ignoring case; no silent renaming
             raise ValueError(f"dataset name {finding['name']!r} is given more than once")
         used.add(finding["name"].lower())
+        source = bound_source(finding) if bind else finding["name"]  # first: another kind or store is refused for that, not for a column
         fields: list[dict[str, Any]] = []
         skipped: list[str] = []
         identifiers: set[str] = set()
@@ -122,7 +157,7 @@ def export_ossie(findings: list[dict[str, Any]], *, model: str, unknown: str = "
             fields.append(field)
         if not fields:
             raise ValueError(f"dataset {finding['name']!r} has no column with a type; nothing is exported")
-        dataset: dict[str, Any] = {"name": finding["name"], "source": bound_source(finding) if bind else finding["name"], "fields": fields}
+        dataset: dict[str, Any] = {"name": finding["name"], "source": source, "fields": fields}
         if skipped:
             dataset["description"] = f"Left out, empty in every file read (type undetermined): {', '.join(skipped)}."
         datasets.append(dataset)
