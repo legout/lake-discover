@@ -52,6 +52,7 @@ from lake_discover.inventory import (
     check_connection,
     check_root,
     classify,
+    is_ducklake_file,
     is_parquet,
     name_families,
     select_candidate,
@@ -329,6 +330,8 @@ async def _enumerate(store: Any, rel: str, root_depth: int, objs: list[dict[str,
             here = depth - root_depth  # levels count from the selection root
             if pydala and here == 0:
                 objs = [o for o in objs if o["name"] not in SIDECARS]
+            if any(is_ducklake_file(o["name"]) for o in objs):  # D1: before the sidecars are set aside and before any footer is read
+                raise _Halt("blocked", f"DuckLake data file names found below the selection at {shown(rel)}: the files of a table of a catalog, not loose files; read the table through its catalog (--as ducklake --catalog FILE)")
             markers = [m for m in MARKER_DIRS if m in dirs]
             if markers:
                 raise _Halt("blocked", f"marker {markers[0]} found below the selection at {shown(rel)}")
@@ -971,6 +974,8 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
         return doc
     if not files or not fields or len(set(files)) != len(files) or files != sorted(files):
         raise ValueError("a verified finding needs unique, path-ordered files and non-empty fields")
+    if kind in ("file", "hive", "parquet-group", "pydala") and any(is_ducklake_file(file.rsplit("/", 1)[-1]) for file in files):
+        raise ValueError("a raw-file finding names a DuckLake data file: the files of a table of a catalog are not loose files; read the table through its catalog (--as ducklake --catalog FILE)")  # D1: findings of 0.3.x and earlier
     _check_fields(fields, keys, kind, len(files))
     if {"widened" in f for f in fields} != {"widened" in doc} or {f["name"] for f in fields if f.get("widened")} != {w["column"] for w in widened}:
         raise ValueError("widened: the finding lists exactly the columns that carry the flag, and every field carries it when the finding does")  # W5

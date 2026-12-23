@@ -28,7 +28,7 @@ lake-discover find ROOT --format parquet --name '*orders*' --progress --inventor
 - Output files must be new (nothing is overwritten) and outside a local root. `--progress` writes to stderr only.
 - Large lakes: the default budget stops after 120 s (`--deadline`) or 1000 listing calls (`--max-calls`). Raise both deliberately and say so.
 
-DuckLake is the exception: nothing is listed. `lake-discover find ROOT --format ducklake --catalog /lake/lake.ducklake --name orders` reads the catalog instead.
+DuckLake is the exception: nothing is listed. `lake-discover find ROOT --format ducklake --catalog /lake/lake.ducklake --name orders` reads the catalog instead. A folder with `ducklake-<uuid>.parquet` or `-delete.parquet` file names is a `ducklake-marker` (unreleased): never select it or the files in it as loose Parquet. `inspect` blocks that with exit code 3 (or 2 for the marker itself) and the reason names `--as ducklake --catalog`; use the catalog, or ask the user where it is. Limits: partitioned tables show as `hive` in a scan and are only caught by `inspect`; files registered by hand under other names are not recognized; a strict older reader (0.3.1) refuses an inventory that holds the new kind.
 
 ## 3. Read the status before the candidates
 

@@ -49,8 +49,9 @@ from lake_discover._store import (
 
 VERSIONS = ("1.0", "1.1")
 SCHEMA = "main"  # the schema the extension creates its metadata tables in (its METADATA_CATALOG default)
-CONFIG = {  # no extension is installed or loaded, no file beyond the catalog is reached, nothing is written
+CONFIG = {  # no extension is installed or loaded, no file beyond the catalog is reached, no secret is stored, nothing is written
     "autoinstall_known_extensions": False, "autoload_known_extensions": False, "enable_external_access": False,
+    "allow_persistent_secrets": False,  # set when the catalog is opened: no stored secret is read from or written to ~/.duckdb
 }
 COLUMNS = {  # the metadata tables read and the columns the specification gives them; a catalog without one is not DuckLake 1.x
     "ducklake_metadata": ("key", "value", "scope", "scope_id"),
@@ -390,20 +391,27 @@ def read(path: str, want: tuple[str, str] | None, live: dict[str, Any]) -> dict[
         if live.get("abandoned"):  # the caller stopped waiting before the connection existed: nothing is read
             return {}
         con.execute("BEGIN TRANSACTION")
-        names = {r[0] for r in con.execute("SELECT table_name FROM duckdb_tables() WHERE schema_name = 'main' AND database_name = current_database()").fetchall()}
-        views = {r[0] for r in con.execute("SELECT view_name FROM duckdb_views() WHERE schema_name = 'main' AND database_name = current_database() AND NOT internal").fetchall()}
+        # the system functions are named with their catalog: a macro stored in the catalog shadows an unqualified name
+        # (``max``, ``current_database``, ``duckdb_columns``) and would run its SQL in place of the function
+        names = {r[0] for r in con.execute("SELECT table_name FROM system.main.duckdb_tables() WHERE schema_name = 'main' AND database_name = system.main.current_database()").fetchall()}
+        views = {r[0] for r in con.execute("SELECT view_name FROM system.main.duckdb_views() WHERE schema_name = 'main' AND database_name = system.main.current_database() AND NOT internal").fetchall()}
         present: dict[str, set[str]] = {}
-        for table, column in con.execute("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'main'").fetchall():
+        generated: set[str] = set()
+        for table, column, is_generated in con.execute("SELECT table_name, column_name, is_generated FROM system.main.duckdb_columns() WHERE schema_name = 'main' AND database_name = system.main.current_database()").fetchall():
             present.setdefault(table, set()).add(column)
+            if is_generated:
+                generated.add(table)
         for table, needed in COLUMNS.items():
             if table not in names:
                 raise Unsupported(f"format conflict: not a DuckLake catalog: {table} is {'a view, not a table' if table in views else 'missing'} in schema {SCHEMA}")
             missing = [c for c in needed if c not in present.get(table, ())]
             if missing:
                 raise Unsupported(f"format conflict: {table} has no column {missing[0]}: not a DuckLake 1.x catalog")
+            if table in generated:  # D4: a generated column runs SQL stored in the catalog whenever the table is read
+                raise Unsupported(f"format conflict: {table} has a generated column: its stored SQL would run when the table is read")
         rows: dict[str, Any] = {
             "metadata": con.execute("SELECT key, value, scope, scope_id FROM main.ducklake_metadata").fetchall(),
-            "snapshot": con.execute("SELECT max(snapshot_id) FROM main.ducklake_snapshot").fetchall(),
+            "snapshot": con.execute("SELECT system.main.max(snapshot_id) FROM main.ducklake_snapshot").fetchall(),
             "schema": con.execute("SELECT schema_id, schema_name, path, path_is_relative, begin_snapshot, end_snapshot FROM main.ducklake_schema").fetchall(),
             "table": con.execute("SELECT table_id, schema_id, table_name, path, path_is_relative, begin_snapshot, end_snapshot FROM main.ducklake_table").fetchall(),
         }
@@ -489,6 +497,12 @@ def _verify(source: Path, target: Path, admitted: tuple[int, int], identity: tup
         raise Changed(f"the private copy of {what}", "does not read back as the bytes copied")
 
 
+def copied_name(catalog: Path, name: str) -> bool:
+    """D4: of everything named like the catalog only the catalog and its write-ahead log travel into the private copy;
+    the other sidecars are observed (a change is incomplete) but never copied and never charged."""
+    return name in (catalog.name, catalog.name + ".wal")
+
+
 def copy(catalog: Path, admitted: dict[str, tuple[int, int] | None], live: dict[str, Any]) -> Path:
     """One worker thread: the admitted regular files (the catalog and its write-ahead log; directory sidecars stay
     where they are) copied into a new private directory. Returns it; ``live["private"]`` names it from the moment it
@@ -499,7 +513,7 @@ def copy(catalog: Path, admitted: dict[str, tuple[int, int] | None], live: dict[
         if live.get("abandoned"):
             raise Abandoned
         for name, entry in admitted.items():
-            if entry is not None:
+            if entry is not None and copied_name(catalog, name):
                 _copy_file(catalog.parent / name, private / name, entry, "the catalog" if name == catalog.name else "the write-ahead log", name == catalog.name, live)
         if live.get("abandoned"):  # the caller stopped waiting meanwhile: a copy nobody reads is removed here, not left behind
             raise Abandoned
@@ -547,7 +561,7 @@ async def consistent(catalog: Path, budget: Budget, limits: dict[str, Any], want
         raise Halted("blocked", f"format conflict: {e.what} is not a regular file (a symbolic link, a directory or a special file): nothing is read") from e
     except OperationFailed as e:
         raise Halted("incomplete", f"the catalog cannot be observed ({e.status}): {e.message}") from e
-    size = sum(entry[0] for entry in before.values() if entry is not None)
+    size = sum(entry[0] for name, entry in before.items() if entry is not None and copied_name(catalog, name))
     if size > limits["max_metadata_bytes"]:
         raise Halted("incomplete", f"metadata budget {limits['max_metadata_bytes']} exhausted before the catalog was read: {size} bytes")
     live: dict[str, Any] = {}

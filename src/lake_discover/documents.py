@@ -129,6 +129,21 @@ def check_target(out: str, source: Path | None) -> None:
             raise ValueError("output must be outside the local source root")
 
 
+def check_catalog_target(out: str, catalog: Path) -> None:
+    """A DuckLake catalog and everything named like it (its write-ahead log, ``.tmp`` and any other sidecar) are never
+    an output target: a new ``name.wal`` would be replayed by the next writer. The catalog is an absolute path.
+    Names are compared ignoring case (a case-insensitive file system names the same file) and the directory by
+    identity, so a link or an unusual spelling of it does not help."""
+    if out == "-":
+        return
+    parent = Path(os.path.abspath(out)).parent
+    name = os.path.basename(os.path.abspath(out)).casefold()
+    if name != catalog.name.casefold() and not name.startswith(catalog.name.casefold() + "."):
+        return
+    if parent.is_dir() and os.path.samefile(parent, catalog.parent):
+        raise ValueError("output must not be the catalog or a file named like it (its write-ahead log or another sidecar)")
+
+
 def write_output(out: str, text: str, *, source: Path | None) -> None:
     """Stdout gets one document; a file target is created new, fully serialized, never overwritten."""
     check_target(out, source)

@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -686,3 +687,140 @@ def test_a_fifo_swapped_in_after_the_observation_is_refused_without_waiting(tmp_
         victim.unlink()
         aside.rename(victim)
     assert lake.path.read_bytes() == saved
+
+
+# ---- M24 (spec 0010 D4): opening a catalog safely ---------------------------------------------------------
+
+
+def test_persistent_secrets_are_off_from_the_moment_the_catalog_is_opened(tmp_path, monkeypatch, empty_home):
+    lake, _ids = two_schemas(tmp_path)
+    real_connect, seen = duckdb.connect, []
+
+    def connect(path, **kwargs):
+        con = real_connect(path, **kwargs)
+        setting = con.execute("SELECT current_setting('allow_persistent_secrets')").fetchall()
+        with pytest.raises(duckdb.Error):
+            con.execute("CREATE PERSISTENT SECRET s (TYPE s3, KEY_ID 'k', SECRET 's')")  # nothing is stored under ~/.duckdb
+        seen.append((kwargs.get("config", {}).get("allow_persistent_secrets"), setting))
+        return con
+
+    monkeypatch.setattr(duckdb, "connect", connect)
+    assert table(lake.root)["status"] == "verified"
+    assert seen == [(False, [(False,)])]  # asked for in the configuration of the connection, not changed afterwards
+    assert not (empty_home / ".duckdb" / "stored_secrets").exists()
+
+
+def rebuild(lake: ducklake.Lake, name: str, definition: str, keep: str) -> None:
+    """The catalog table ``name`` as a table with another definition (here: with a generated column), its rows kept."""
+    edit(lake, f"CREATE TABLE copy AS SELECT * FROM {name}; DROP TABLE {name}; CREATE TABLE {name} ({definition}); INSERT INTO {name} ({keep}) SELECT {keep} FROM copy; DROP TABLE copy")
+
+
+GENERATED = {
+    "a read column": ("ducklake_snapshot", "snapshot_id BIGINT GENERATED ALWAYS AS (99), snapshot_time TIMESTAMPTZ, schema_version BIGINT, next_catalog_id BIGINT, next_file_id BIGINT", "snapshot_time, schema_version, next_catalog_id, next_file_id"),
+    "a column that is not read": (
+        "ducklake_data_file",
+        "data_file_id BIGINT PRIMARY KEY, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, file_order BIGINT, path VARCHAR, path_is_relative BOOLEAN, file_format VARCHAR, record_count BIGINT, file_size_bytes BIGINT, footer_size BIGINT, row_id_start BIGINT, partition_id BIGINT, encryption_key VARCHAR, mapping_id BIGINT, partial_max BIGINT, shadow VARCHAR GENERATED ALWAYS AS (path)",
+        "data_file_id, table_id, begin_snapshot, end_snapshot, file_order, path, path_is_relative, file_format, record_count, file_size_bytes, footer_size, row_id_start, partition_id, encryption_key, mapping_id, partial_max",
+    ),
+    "a column of the metadata table": ("ducklake_metadata", 'key VARCHAR NOT NULL, "value" VARCHAR NOT NULL, scope VARCHAR GENERATED ALWAYS AS (NULL::VARCHAR), scope_id BIGINT', 'key, "value", scope_id'),
+}
+
+
+@pytest.mark.parametrize("label", GENERATED)
+def test_a_generated_column_in_a_catalog_table_blocks_before_any_row_is_read(tmp_path, label):
+    lake, _ids = two_schemas(tmp_path)
+    name, definition, keep = GENERATED[label]
+    rebuild(lake, name, definition, keep)
+    reason = f"{name} has a generated column: its stored SQL would run when the table is read"
+    blocked(table(lake.root), reason)
+    found = search(lake.root)
+    assert found["status"] == "incomplete" and reason in found["reason"] and found["matches"] == []  # the search reads the same tables
+
+
+def test_the_proof_cannot_be_hidden_by_sql_that_the_catalog_stores(tmp_path):
+    """A macro in the catalog shadows an unqualified system function: the check for generated columns, the list of
+    tables and the newest snapshot must not depend on a name the catalog can define."""
+    lake, ids = two_schemas(tmp_path)
+    edit(lake, "CREATE MACRO max(x) AS 42; CREATE MACRO current_database() AS 'elsewhere'")
+    verified(table(lake.root), [f"{DATA}main/orders/{lake.file_name(ids['b'])}"], binding("main", ids["main"], f"{DATA}main/orders/"))  # the real snapshot 3, not 42
+    name, definition, keep = GENERATED["a read column"]
+    rebuild(lake, name, definition, keep)
+    edit(lake, "CREATE MACRO duckdb_columns() AS TABLE SELECT 'main' AS schema_name, 'ducklake_snapshot' AS table_name, 'snapshot_id' AS column_name, false AS is_generated, 'main' AS database_name")
+    blocked(table(lake.root), "ducklake_snapshot has a generated column")
+
+
+def test_only_the_catalog_and_its_write_ahead_log_are_copied(tmp_path, monkeypatch):
+    lake, ids = two_schemas(tmp_path)
+    root, b = lake.root, lake.file_name(ids["b"])
+    (root / f"{CATALOG}.bak").write_bytes(b"x" * 4096)  # a regular file named like the catalog is not part of it
+    (root / f"{CATALOG}.old").write_bytes(b"y" * 4096)
+    (root / f"{CATALOG}.tmp").mkdir()
+    (root / f"{CATALOG}.tmp" / "part").write_bytes(b"z")
+    wal = root / f"{CATALOG}.wal"
+    wal.write_bytes(b"bytes of a write-ahead log that travel with the catalog")
+    original, log = lake.path.read_bytes(), wal.read_bytes()
+    sidecars, seen, real_connect = lake.sidecars(), [], duckdb.connect
+
+    def connect(path, **kwargs):
+        seen.append({p.name: p.read_bytes() for p in Path(path).parent.iterdir()})
+        return real_connect(path, **kwargs)
+
+    with mock.patch.object(duckdb, "connect", connect):
+        verified(table(root), [f"{DATA}main/orders/{b}"], binding("main", ids["main"], f"{DATA}main/orders/"))
+        assert seen == [{CATALOG: original, f"{CATALOG}.wal": log}]  # no other sidecar was copied
+        size = len(original) + len(log)
+        found = table(root, max_metadata_bytes=size)  # and none is charged to the metadata budget
+        assert found["status"] == "verified" and found["used"]["metadata_bytes"] == size, found
+        incomplete(table(root, max_metadata_bytes=size - 1), f"metadata budget {size - 1} exhausted before the catalog was read: {size} bytes")
+    assert lake.sidecars() == sidecars
+
+
+def test_the_private_copy_is_removed_when_the_caller_is_cancelled(tmp_path, monkeypatch):
+    lake, _ids = two_schemas(tmp_path)
+    started, release = threading.Event(), threading.Event()
+    real_read = _ducklake.read
+
+    def slow(path, want, live):  # the worker thread is inside the read of the copy when the caller goes away
+        started.set()
+        release.wait(20)
+        return real_read(path, want, live)
+
+    monkeypatch.setattr(_ducklake, "read", slow)
+    before = set(Path(tempfile.gettempdir()).glob(_ducklake.PRIVATE + "*"))
+
+    async def run() -> set[Path]:
+        task = asyncio.ensure_future(inspect(str(lake.root), None, name="orders", schema="main", table="orders", catalog=str(lake.path), **DUCK))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        left = set(Path(tempfile.gettempdir()).glob(_ducklake.PRIVATE + "*"))  # the worker has not returned yet
+        release.set()
+        return left
+
+    assert asyncio.run(run()) == before
+
+
+def test_the_catalog_and_its_sidecars_are_no_output_target(tmp_path, capsys):
+    cat, data = tmp_path / "cat", tmp_path / "data"
+    data.mkdir()
+    lake = ducklake.Lake(cat, data_path=str(data.resolve()) + "/")  # the catalog lies outside the root: the root rule alone does not protect it
+    orders = lake.table(0, "orders")
+    lake.commit("inserted_into_table:1")
+    orders.insert([10])
+    lake.close()
+    before, state = lake.sidecars(), lake.state()
+    inspect_argv = ["inspect", str(data), "--as", "ducklake", "--catalog", str(lake.path), "--schema", "main", "--table", "orders", "--name", "orders"]
+    find_argv = ["find", str(data), "--format", "ducklake", "--catalog", str(lake.path), "--output", "json"]
+    for target in (f"{CATALOG}.wal", f"{CATALOG}.tmp", f"{CATALOG}.WAL", f"{CATALOG}.bak", CATALOG.upper(), f"./{CATALOG}.wal"):
+        for argv in (inspect_argv, find_argv):
+            with pytest.raises(SystemExit) as exc:
+                lake_discover.main([*argv, "--out", str(cat / target)])
+            captured = capsys.readouterr()
+            assert exc.value.code == 2 and ("catalog" in captured.err or "output file exists" in captured.err) and captured.out == "", (target, argv[0], captured)  # the catalog's own name may already be refused as an existing file
+    assert lake.sidecars() == before and lake.state() == state and not (cat / f"{CATALOG}.wal").exists()  # nothing was created next to the catalog
+    for argv in (inspect_argv, find_argv):  # an ordinary file beside the catalog, outside the root, is a target like any other
+        with pytest.raises(SystemExit) as exc:
+            lake_discover.main([*argv, "--out", str(cat / f"{argv[0]}.out")])
+        assert exc.value.code == 0 and (cat / f"{argv[0]}.out").exists()

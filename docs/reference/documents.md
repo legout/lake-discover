@@ -15,11 +15,20 @@ The top-level fields are `version: 1`, `type: inventory`, `generated`, `root`, `
 | `hive` | `candidate` or `uncertain` | Two or more same-key `key=value` children, or one child respectively; deeper levels remain unverified. |
 | `delta` / `delta-marker` | `candidate` / `blocked` | A `_delta_log/` with a 20-digit JSON commit / without such a commit. |
 | `iceberg` / `iceberg-marker` | `candidate` / `uncertain` | A `*.metadata.json` found / a bare `metadata/` directory. Select either explicitly with `--as iceberg --metadata-path`. |
-| `conflict` | `blocked` | Delta and Iceberg hints at one level. |
+| `ducklake-marker` | `uncertain` | Unreleased (spec 0010 D1): a direct file named in full `ducklake-<uuid>.parquet` or `ducklake-<uuid>-delete.parquet` (UUID in any hex case). The folder is a table boundary of a DuckLake catalog without descendants: its files are no candidates, and the marker is no selection for any `--as` mode (exit code 2). See below. |
+| `conflict` | `blocked` | Delta and Iceberg hints at one level, or one of them beside DuckLake data file names. |
 | `numeric` | `uncertain` | Numeric directories; partition keys are not invented. |
 | `mixed`, `unknown` | `candidate` | Prefix is traversed; direct files are separate candidates. |
 | `empty` | `uncertain` | An empty listing cannot distinguish empty from non-existent. |
 | `unknown` | `denied`, `not-found`, `error`, or `incomplete` | Listing failed or was not completed; not reported as empty. |
+
+### DuckLake data file names
+
+Unreleased (spec 0010 D1). The files of a DuckLake table are named `ducklake-<uuid>.parquet`, and its delete files `ducklake-<uuid>-delete.parquet`. A listing with such a direct name makes its folder a `ducklake-marker`, because the live set of the table is in the catalog, not in the folder: expired and deleted rows would be read as if they were current. `ducklake-marker` is a new inventory kind inside inventory version 1; old `file`, `file-group` and `hive` entries stay readable, **but a strict reader of an earlier release (0.3.1 and before) refuses the whole inventory** that holds the new kind. Only a complete, exact name counts (`ducklake-<uuid>-0.parquet`, `….parquet.bak` or a prefix or a short UUID do not), and a foreign file with such a name is blocked as well.
+
+`inspect` blocks by itself, with a fresh listing and whatever the inventory says (also an inventory of 0.3.x): for a file, a group, a Hive dataset or a PyDala layout it lists every ancestor, the whole selection folder and every Hive leaf before `--files`, `--sample` and the first footer range, and any hit, also one that `--files` would leave out and one beside a single selected file, ends as `blocked` (exit code 3) without a range request; the reason points to `--as ducklake --catalog`. `export ossie` refuses a `file`, `hive`, `parquet-group` or `pydala` finding of an older release whose file list holds such a name; a `ducklake` finding is not affected.
+
+Limits: the scan stops at Hive and numeric levels, so a partitioned table without a direct hit shows as a `hive` hint and only `inspect` finds the names below it; files registered by hand under other names and tables with only inlined data are not recognized; a name is evidence of a table, not a proof, and says nothing about which files are live.
 
 ### Pure groups and name families
 

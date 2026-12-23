@@ -13,7 +13,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, NoReturn
 
-from lake_discover import documents
+from lake_discover import _ducklake, documents
 from lake_discover._progress import Progress, reporting
 from lake_discover._store import plan_root, validate_budget
 from lake_discover.inspection import (
@@ -195,6 +195,8 @@ def _inspect(args: argparse.Namespace) -> int:
     if args.max_metadata_bytes < 1:
         raise ValueError("max_metadata_bytes must be an integer >= 1")
     documents.check_target(args.out, spec.local)
+    if args.catalog is not None:
+        documents.check_catalog_target(args.out, _ducklake.catalog_path(args.catalog))
     if args.as_format == "ducklake":
         if args.inventory is not None or args.path is not None:
             raise ValueError("a DuckLake table is chosen by --catalog, --schema and --table: INVENTORY and --path are not allowed")
@@ -243,9 +245,10 @@ def _table(search: dict[str, Any]) -> str:
     for row in rows:
         width = max(width, len(row[0]))
     status_width = max([len("status"), *(len(row[2]) for row in rows)]) if any(groups) else 0  # the last column needs no padding
-    lines = [f"{'path':<{width}}  {'kind':<13} {'status':<{status_width}}" + ("  table" if ducklake else "") + ("  group" if any(groups) else "")]
+    kind_width = max([13, *(len(row[1]) for row in rows)])
+    lines = [f"{'path':<{width}}  {'kind':<{kind_width}} {'status':<{status_width}}" + ("  table" if ducklake else "") + ("  group" if any(groups) else "")]
     for (path, kind, status, table), group in zip(rows, groups, strict=True):
-        lines.append(f"{path:<{width}}  {kind:<13} {status:<{status_width}}" + (f"  {table}" if ducklake else "") + (f"  {group}" if group else ""))
+        lines.append(f"{path:<{width}}  {kind:<{kind_width}} {status:<{status_width}}" + (f"  {table}" if ducklake else "") + (f"  {group}" if group else ""))
     coverage = f"{len(rows)} match(es); {'catalog' if ducklake else 'scan'} {search['status']}" + (f": {search['reason']}" if search["reason"] else "")
     return "\n".join(lines) + f"\n\n{coverage}; {search['used']['calls']} calls; {len(search['unvisited'])} unvisited prefix(es)\n"
 
@@ -262,6 +265,8 @@ def _find(args: argparse.Namespace) -> int:
     limits = _limits(args)
     validate_budget(**limits)
     documents.check_target(args.out, spec.local)  # both targets before any work; each file is written completely on its own
+    if ducklake:
+        documents.check_catalog_target(args.out, _ducklake.catalog_path(args.catalog))
     inventory_out = args.inventory_out
     if inventory_out is not None:
         if ducklake:

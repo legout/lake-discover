@@ -47,13 +47,14 @@ HIVE_SEGMENT = re.compile(r"^[^/=]+=[^/=]+$")  # exactly one '=' and two non-emp
 NUMERIC = re.compile(r"^[0-9]+(-[0-9]+)*$")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 DIGITS = re.compile(r"[0-9]+")
+DUCKLAKE_FILE = re.compile(rf"ducklake-{UUID.pattern}(?:-delete)?\.parquet")  # D1: a data or delete file of a DuckLake table, named as its specification writes it; similar names do not count
 FAMILIES_SHOWN = 10  # families named in the evidence of a group; the rest is counted
 FAMILY_LINE = re.compile(r"name family ([^:]+): ([0-9]+) files, first ")  # matched at the line start; the names in it are plain or withheld
 FURTHER_LINE = re.compile(r"further name families: ([0-9]+), files: [0-9]+$")
 WITHHELD = "<name withheld>"
-TABLE_KINDS = ("conflict", "delta", "iceberg")  # a table format is evidenced at this level: nothing below is a loose file
+TABLE_KINDS = ("conflict", "delta", "iceberg", "ducklake-marker")  # a table format is evidenced at this level: nothing below is a loose file
 KINDS = (
-    "conflict", "delta", "delta-marker", "iceberg", "iceberg-marker",
+    "conflict", "delta", "delta-marker", "iceberg", "iceberg-marker", "ducklake-marker",
     "hive", "numeric", "file-group", "mixed", "unknown", "empty", "file",
 )
 STATUSES = ("candidate", "blocked", "uncertain", *FLAGGED)
@@ -63,25 +64,35 @@ INVENTORY_KEYS = (
 )
 
 
+def is_ducklake_file(name: str) -> bool:
+    """D1: is this file name ``ducklake-<uuid>.parquet`` or ``ducklake-<uuid>-delete.parquet`` in full?"""
+    return DUCKLAKE_FILE.fullmatch(name) is not None
+
+
 def classify(objs: list[str], dirs: list[str]) -> tuple[str, str, list[str], str | None, list[str], bool]:
     """Classify one prefix from its children (S1, top-down): (kind, status, evidence, marker, keys, expand).
 
     ``dirs`` are ``sub/`` names. A Delta or Iceberg hint stops the prefix; two hints at one level are a
     conflict that needs no confirmation, and a direct ``*.metadata.json`` makes listing ``metadata/``
-    redundant. A single marker directory is confirmed by listing only that directory.
+    redundant. A single marker directory is confirmed by listing only that directory. A DuckLake data
+    file name (D1) is a hint of the same rank: the folder is a table boundary without descendants, and
+    beside a Delta or Iceberg hint it is a conflict.
     """
     delta = "_delta_log/" in dirs
     direct = [n for n in objs if ICEBERG_META.search(n)]
     folder = "metadata/" in dirs
-    if delta and (direct or folder):
-        hints = " and ".join(["_delta_log/"] + (["*.metadata.json"] if direct else []) + (["metadata/"] if folder else []))
-        return "conflict", "blocked", [f"Delta and Iceberg hints at this level: {hints}"], None, [], False
+    lake = [n for n in objs if is_ducklake_file(n)]
+    if (delta and (direct or folder)) or (lake and (delta or direct or folder)):
+        hints = " and ".join((["_delta_log/"] if delta else []) + (["*.metadata.json"] if direct else []) + (["metadata/"] if folder else []) + (["DuckLake data file names"] if lake else []))
+        return "conflict", "blocked", [f"{'Table format hints' if lake else 'Delta and Iceberg hints'} at this level: {hints}"], None, [], False
     if delta:
         return "delta", "candidate", ["marker directory _delta_log/"], "_delta_log/", [], False
     if direct:
         return "iceberg", "candidate", [f"*.metadata.json at this level: {len(direct)}"], None, [], False
     if folder:
         return "iceberg", "candidate", ["marker directory metadata/"], "metadata/", [], False
+    if lake:
+        return "ducklake-marker", "uncertain", [f"DuckLake data file names: {len(lake)}; the files of a table of a catalog, not loose files: read the table through its catalog (--as ducklake --catalog FILE)"], None, [], False
     sidecars = sorted(n for n in objs if n in SIDECARS)
     data = [n for n in objs if n not in SIDECARS]
     if sidecars and dirs and not data:

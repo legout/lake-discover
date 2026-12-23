@@ -27,7 +27,7 @@ class Table:
     def insert(self, amounts: list[int], *, name: str | None = None, path: str | None = None, path_is_relative: bool = True, snapshot: int | None = None) -> int:
         """A Parquet file of the ``amount`` rows, registered as live from ``snapshot`` (default: the current one)."""
         lake = self.lake
-        name = name or f"ducklake-{uuid.uuid4()}-{lake.next_file_id}.parquet"
+        name = name or f"ducklake-{uuid.uuid4()}.parquet"  # the documented name of the specification
         file = lake.data_dir / self.directory / name
         file.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.table({"amount": pa.array(amounts, pa.int64())}), file)
