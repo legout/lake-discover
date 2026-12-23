@@ -83,6 +83,8 @@ lake-discover export ossie orders.yaml customers.yaml --model sales --out sales.
 
 Export validates every finding and is all-or-nothing: one unverified or conflicting finding and nothing is written. The model holds the logical dataset and source names and the fields with their Ossie datatypes, and no paths, partitions or descriptions. Keep the findings next to it: they are the physical record, and a consumer must still bind each logical source.
 
+Only when the user asks for a model a consumer can read directly, add `--bind` (unreleased, spec 0009): each `source` becomes `read_parquet('<root>/<path>/<glob>')` for a Parquet file or group of a local path or an S3 prefix. Say before you run it that **the model then discloses the root** (a local path or `s3://bucket/prefix`, never an endpoint, profile or key) and that it is no snapshot (files added later that match the glob are read too). It refuses the whole export for every other kind or store, for a group finding from before this option (inspect it again), for glob characters, and for a column that is empty in a file of another type than the column; report that refusal, do not work around it, and never add `--bind` on your own.
+
 ## Credentials
 
 One mode per call, and the same mode for `scan`/`find` and `inspect`:

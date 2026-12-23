@@ -115,10 +115,12 @@ Returns one inspection finding, including a status. It re-lists the selection an
 ## `export_ossie`
 
 ```python
-def export_ossie(findings: list[dict], *, model: str, unknown: str = "error") -> dict
+def export_ossie(findings: list[dict], *, model: str, unknown: str = "error", bind: bool = False) -> dict
 ```
 
 Returns an Ossie `0.3.0.dev0` model draft from a non-empty list of verified findings. All inputs are validated before a model is returned; the function does not access storage. A column that is empty in every file read (`unknown: true`) has no type: `unknown="error"` (default) raises `ValueError` naming it, `unknown="skip"` leaves it out and names it in the description of its dataset; any other value raises `ValueError`. The CLI option is `export ossie --unknown error|skip`.
+
+`bind=True` (unreleased, spec 0009; CLI `export ossie --bind`) writes each dataset's `source` as `read_parquet('<root>/<path>/<glob>')` for a Parquet file or a Parquet group of a local path or an S3 prefix, and raises `ValueError` for everything it cannot bind exactly (see the [CLI reference](cli.md) and [documents](documents.md#recorded-types-of-empty-files-and-the-bound-source)); anything other than a `bool` raises as well. The model then discloses the root, so treat it like the path itself. `bound_source` of `lake_discover.ossie` is the one function that forms it. Without `bind` the model is what it was.
 
 ## `main`
 

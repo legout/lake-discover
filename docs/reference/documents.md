@@ -96,6 +96,19 @@ Every field of a `verified` or `sampled` group finding carries `missing_in`, the
 
 Every field of a `parquet-group` finding carries `empty_in` (default 0) and `unknown` (default false) next to `missing_in`; Hive, PyDala, single files and the table formats carry neither and compare their schemas exactly as before.
 
+#### Recorded types of empty files and the bound source
+
+Unreleased (spec 0009 B1 to B4). Two keys are new, both additive and only on a `parquet-group` finding:
+
+- `selection` at the finding: the glob of `--files` the group was selected with, or `null` for the whole group. A group finding written by an earlier release has no such key: it stays valid and exports unbound, but a bound export (`export ossie --bind`) refuses it, because nothing says which files it covers.
+- `empty_types` at a field that is empty in some file (`empty_in > 0`; no key otherwise): the distinct physical and logical types of the files where the column is empty, in the notation of `conflicts` (`DOUBLE`, `INT64 INTEGER(64,true)`), sorted by physical type and then annotation, and the two notations of a signed full-width integer (spec 0008) are one type, listed once in the notation of the first empty file. The type of a column is the type of the files where it has values; `empty_types` is what the other files were written as, which no reader of the finding could know before. Offline validation refuses `empty_types` that is not a list of such names, that is empty, longer than `empty_in`, unsorted, with a repeated type (also in the other notation of an integer), or on any field of another kind.
+
+`export ossie --bind` (`bind=True`) turns `source` into `read_parquet('<root>/<path>/<glob>')`: the root without its trailing slash (a local path or `s3://bucket/prefix`), the path of the finding (the point `.` of a group at the root is dropped), and `*.parquet` for a whole group or its `selection`; a single file binds to its path. A `'` in any of them is doubled. Nothing but this path stands in the model: never an endpoint, region, profile or key. The model **discloses the root** (a local path or the bucket and prefix) to whoever gets it.
+
+The whole export is refused (nothing is written) when the dataset is not a Parquet file or group, or its root is not a local path or an S3 prefix; when a group finding records no `selection`; when the root or the path holds `*`, `?`, `[`, `]` or a backslash (in S3 also `#`); when the glob holds a `/`, `**`, `[`, `]` or a backslash, or in S3 a `?` or `#` (only `*` and `?` in a file name are read by DuckDB as the check read them); when a file of the finding does not match the glob as DuckDB reads it (case-sensitive, so `*.parquet` does not take `X.PARQUET`; a name with a backslash is skipped by DuckDB's `*`); and when a column cannot be read losslessly. A column that is empty in some file is read by DuckDB under one type for all files, so an empty file of another type than the column can change the values: a large `INT64` beside an empty `DOUBLE` becomes a `DOUBLE`. A column that is not a `String` is therefore refused when any entry of its `empty_types` differs from its own type (the two integer notations are equal), or when the finding records none (an older finding). A `String` column reads any empty neighbour as it is. These rules were measured against DuckDB 2.0.1 on local files, which also is the only evidence: S3 globbing is not exercised here.
+
+The binding is not a snapshot: a file added later that matches the glob is read as well and was never checked. A column left out with `--unknown skip` still shows in `SELECT *`.
+
 **Structured conflicts.** A `parquet-group` finding carries `conflicts`, a list that is empty except for a `blocked` finding caused by a type conflict, where it holds the first conflict found: `{column, a: {type, file}, b: {type, file}}`. `type` is the physical type, followed by the annotation when there is one (`DOUBLE`, `BYTE_ARRAY STRING`), `a` is the first file read with that column typed and `b` the file that contradicts it. A column name or file path outside the plain name alphabet is `<name withheld>` here too. `reason` is unchanged and stays the display text.
 
 The new keys are additive and the document keeps `version: 1` for inventories and findings: a reader that ignores unknown keys can ignore them. The strict validation of this package from before spec 0006 (0.3.1 and the development state before it) does not ignore them: it refuses a finding with `conflicts`, `empty_in` or `unknown` and an inventory with `name_families`.
@@ -110,7 +123,7 @@ Unreleased (spec 0007). Real lakes drift: the same column is a `DOUBLE` with val
 
 Offline validation and export, additionally: `widened` only on a `parquet-group`, only as a list, entries only in a `verified` finding, each with `column`, a non-empty `from` of unique number or boolean types and `to: "STRING"`; the columns of the entries are exactly the fields with `widened: true`, such a field is `BYTE_ARRAY` `STRING`, the field flag and the finding key come together, and a `verified` finding has a `reason` exactly when it lists a widened column. Every source type and the string need a file of their own that has values in the column: `len(from) + 1 <= files - missing_in - empty_in`, and the two notations of one integer are not two sources.
 
-The keys are additive and the document keeps `version: 1`, but older readers refuse them: the strict validation of 0.3.1 and of the development state before spec 0007 rejects `widened` in a finding and in a field. Findings without `widen` are unchanged and valid for every reader.
+The keys are additive and the document keeps `version: 1`, but older readers refuse them: the strict validation of 0.3.1 and of the development state before spec 0007 rejects `widened` in a finding and in a field. Findings without `widen` are unchanged and valid for every reader. The same holds for `selection` and `empty_types` (spec 0009, see above): **a strict older reader rejects a group finding that carries either key**, and every new group finding does (`selection`, also when it is `null`); only a finding without an empty file is free of `empty_types`.
 
 Offline validation and export refuse:
 
@@ -120,6 +133,7 @@ Offline validation and export refuse:
 - `empty_in` or `unknown` outside the fields of a `parquet-group`, an `empty_in` above the number of files that have the column, above zero for a column with `nullable: false`, an `unknown` column with a type, and a column that is empty wherever it is present without `unknown: true` (or the reverse);
 - `conflicts` on any kind other than `parquet-group`, entries that are not `{column, a: {type, file}, b: {type, file}}`, and entries in a finding that is not `blocked`;
 - an inconsistent `widened` (see [type widening](#type-widening-to-string));
+- `selection` on any kind other than `parquet-group`, an empty or non-text `selection`, and `empty_types` that is malformed (see [recorded types](#recorded-types-of-empty-files-and-the-bound-source));
 - a group in which every column is missing in at least one file, because such a check would have ended as `blocked` (no shared column).
 
 ### Column names
@@ -168,7 +182,7 @@ DuckLake types map to the same Ossie datatypes: `boolean` to Boolean; `int8`, `i
 
 ## Ossie model draft
 
-Export produces an Ossie `0.3.0.dev0` model with one dataset per finding. Only a `verified` finding is exported; `blocked`, `incomplete` and `sampled` findings are refused. A dataset's `name` and `source` are its logical name. Each field has an identifier, the mapped datatype and a SQL expression:
+Export produces an Ossie `0.3.0.dev0` model with one dataset per finding. Only a `verified` finding is exported; `blocked`, `incomplete` and `sampled` findings are refused. A dataset's `name` is its logical name, and so is its `source` unless the export is bound (`--bind`, below). Each field has an identifier, the mapped datatype and a SQL expression:
 
 - The identifier is the Parquet name itself when it matches `[A-Za-z_][A-Za-z0-9_]{0,127}`. Otherwise it is derived: every other character becomes `_`, a result that starts with a digit gets a `c` in front, and it is cut to 128 characters. `487` becomes `c487`, `order number` becomes `order_number` and `Messwert [mm]` becomes `Messwert__mm_`.
 - The expression is the Parquet name in double quotes with each embedded double quote doubled, and nothing else: `"487"`, `"order number"` and `"a"" + ""b"` for the name `a" + "b`, whose identifier is `a_____b`.
@@ -176,4 +190,4 @@ Export produces an Ossie `0.3.0.dev0` model with one dataset per finding. Only a
 - A widened column (spec 0007, `widened: true`) is a `String` whose expression is `CAST("<name>" AS VARCHAR)`, the name quoted as above, and whose `description` says that it was widened to STRING from the listed types and cast to text. It is the only field with a description. A reader that does not know the widening sees the type `String`; numbers become text.
 - Two fields of one dataset with the same identifier, letter case ignored (`a-b` and `a_b`), refuse the whole export, also beside other valid findings. Nothing is renamed silently; the findings stay `verified`.
 
-The draft includes no physical paths, partitions, credentials or relationships, and no descriptions except the note on a widened column. It is not an executable binding: keep the findings and arrange the logical sources separately. Export validates the entire input and fails without a partial model on any conflict or unverified finding.
+Unless `--bind` is given, the draft includes no physical paths, partitions, credentials or relationships, and no descriptions except the note on a widened column. It is not an executable binding: keep the findings and arrange the logical sources separately. With `--bind` the `source` is `read_parquet('<root>/<path>/<glob>')` for a Parquet file or group and discloses the root (see [recorded types of empty files and the bound source](#recorded-types-of-empty-files-and-the-bound-source)); nothing else changes. Export validates the entire input and fails without a partial model on any conflict or unverified finding.

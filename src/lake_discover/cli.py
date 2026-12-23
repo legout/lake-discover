@@ -167,6 +167,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("findings", nargs="+", help="local inspection v1 documents (YAML or JSON)")
     p.add_argument("--model", required=True, help="name of the semantic model")
     p.add_argument("--unknown", choices=("error", "skip"), default="error", help="a column that is empty in every file read has no type: error (default) refuses the export and names it, skip leaves the column out and names it in the dataset description")
+    p.add_argument("--bind", action="store_true", help="write each dataset's source as read_parquet('<root>/<path>/<glob>') instead of the logical name, for Parquet files and groups of a local path or s3://bucket/prefix: the model then discloses the root (never an endpoint, profile, region or key) and is only as current as the files at that path; anything it cannot read exactly as it was checked is refused")
     _output_arguments(p, formats=("yaml",))
     return parser
 
@@ -295,7 +296,7 @@ def _find(args: argparse.Namespace) -> int:
 def _export(args: argparse.Namespace) -> int:
     documents.check_target(args.out, None)
     findings = [documents.load_document(path) for path in args.findings]
-    model = export_ossie(findings, model=args.model, unknown=args.unknown)
+    model = export_ossie(findings, model=args.model, unknown=args.unknown, bind=args.bind)
     for finding in findings:  # offline: every local root a finding names is a source the target must stay outside of
         if finding["connection"]["store"] == "file":
             documents.check_target(args.out, Path(finding["root"]))  # canonical: validate_finding ran inside export_ossie

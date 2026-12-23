@@ -56,7 +56,7 @@ def test_an_empty_double_column_beside_a_string_column_is_verified_as_string(tmp
     assert found["files"] == ["g/a.parquet", "g/b.parquet"] and found["binding"] == {"format": "parquet", "path": "g/"}
     assert column(found) == {
         "name": "E", "physical": "BYTE_ARRAY", "logical": "STRING", "nullable": True, "datatype": "String",
-        "missing_in": 0, "empty_in": 1, "unknown": False,
+        "missing_in": 0, "empty_in": 1, "empty_types": ["DOUBLE"], "unknown": False,
     }
     assert (column(found, "id")["empty_in"], column(found, "id")["unknown"]) == (0, False)
     validate_finding(found)
@@ -121,7 +121,7 @@ def test_a_column_empty_in_every_file_is_unknown_and_the_export_names_it(tmp_pat
     assert found["status"] == "verified" and found["conflicts"] == []
     assert column(found) == {
         "name": "E", "physical": None, "logical": None, "nullable": True, "datatype": None,
-        "missing_in": 0, "empty_in": 2, "unknown": True,
+        "missing_in": 0, "empty_in": 2, "empty_types": ["DOUBLE"], "unknown": True,
     }
     validate_finding(found)
     with pytest.raises(ValueError, match=r"'E'"):
@@ -158,7 +158,7 @@ def test_an_all_null_unannotated_byte_array_beside_a_string_is_empty_and_verifie
     assert found["status"] == "verified" and found["conflicts"] == []
     assert column(found) == {
         "name": "E", "physical": "BYTE_ARRAY", "logical": "STRING", "nullable": True, "datatype": "String",
-        "missing_in": 0, "empty_in": 1, "unknown": False,
+        "missing_in": 0, "empty_in": 1, "empty_types": ["BYTE_ARRAY"], "unknown": False,
     }
     validate_finding(found)
     assert [f["datatype"] for f in export_ossie([found], model="m")["datasets"][0]["fields"]] == ["Integer", "String"]
@@ -171,7 +171,7 @@ def test_an_all_null_unannotated_byte_array_beside_empty_columns_is_unknown(tmp_
     assert found["status"] == "verified" and found["conflicts"] == []
     assert column(found) == {
         "name": "E", "physical": None, "logical": None, "nullable": True, "datatype": None,
-        "missing_in": 0, "empty_in": 2, "unknown": True,
+        "missing_in": 0, "empty_in": 2, "empty_types": sorted({"DOUBLE" if c is NULLS else "BYTE_ARRAY" for c in columns}), "unknown": True,
     }
     validate_finding(found)
     with pytest.raises(ValueError, match=r"'E'"):
@@ -269,7 +269,7 @@ def test_older_findings_without_the_new_keys_stay_valid_and_forged_ones_are_refu
     old = json.loads(json.dumps(found))
     old.pop("conflicts")
     for f in old["fields"]:
-        f.pop("empty_in"), f.pop("unknown")
+        f.pop("empty_in"), f.pop("unknown"), f.pop("empty_types", None)
     validate_finding(old)  # 0.4.0 and earlier: absent keys mean no empty file and no conflict
     forged = json.loads(json.dumps(found))
     column(forged)["empty_in"] = 5  # more empty files than files read

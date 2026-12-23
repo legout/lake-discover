@@ -75,6 +75,7 @@ ANNOTATED = {"STRING": "String", "DECIMAL": "Decimal", "INTEGER": "Integer", "DA
 LOGICAL = re.compile(r"^([A-Z0-9_]+)(?:\((.*)\))?$")
 PHYSICAL = re.compile(r"^(?:INT32|INT64|INT96|BOOLEAN|FLOAT|DOUBLE|BYTE_ARRAY)$|^FIXED_LEN_BYTE_ARRAY\([1-9][0-9]{0,9}\)$")
 LISTING_NAME = PLAIN_NAME  # a plain name; anything else is withheld from reasons
+TYPE_LOGICAL = re.compile(r"^[A-Z][A-Z0-9_]*(?:\([A-Za-z0-9_=,.\-]*\))?$")  # an annotation as a footer reports it; only what a type name may hold
 
 
 class _Halt(Exception):
@@ -684,6 +685,20 @@ def _distinct(types: list[tuple[str, str | None]]) -> list[tuple[str, str | None
     return list(first.values())
 
 
+def type_pair(name: str) -> tuple[str, str | None]:
+    """The inverse of ``_type_name`` for a recorded type (``empty_types``): the physical type and the annotation, or
+    ``ValueError`` for anything that is not written in the canonical syntax of a footer."""
+    physical, space, logical = name.partition(" ")
+    if not PHYSICAL.fullmatch(physical) or (space and not TYPE_LOGICAL.fullmatch(logical)):
+        raise ValueError("a type name is a physical Parquet type, then its annotation when there is one")
+    return physical, logical or None
+
+
+def same_type(a: tuple[str, str | None], b: tuple[str, str | None]) -> bool:
+    """I1: equal after the one spelling of a signed full-width integer."""
+    return _canonical(a) == _canonical(b)
+
+
 def _may_widen(types: set[tuple[str, str | None]]) -> bool:
     """W2: only numbers, booleans and at most one string type (an integer annotation counts as a number)."""
     kinds = [map_datatype(*t) for t in types]
@@ -716,6 +731,7 @@ class _Union:
         self.order: list[str] = []
         self.present: dict[str, int] = {}
         self.empty: dict[str, int] = {}
+        self.empties: dict[str, list[tuple[str, str | None]]] = {}  # column -> the types of its empty files, in order of first appearance
         self.nullable: dict[str, set[bool]] = {}
         self.lower: dict[str, str] = {}
         self.shared: set[str] | None = None
@@ -753,6 +769,8 @@ class _Union:
                 self.typed.setdefault(name, f)
             self.present[name] = self.present.get(name, 0) + 1
             self.empty[name] = self.empty.get(name, 0) + (f["empty"] is True)
+            if f["empty"] is True and (f["physical"], f["logical"]) not in self.empties.setdefault(name, []):
+                self.empties[name].append((f["physical"], f["logical"]))
             self.nullable.setdefault(name, set()).add(f["nullable"])
         self.read += 1
 
@@ -785,8 +803,13 @@ class _Union:
                 typed = {"name": name, "physical": "BYTE_ARRAY", "logical": "STRING", "nullable": nullable or f["nullable"], "datatype": "String"}
             else:
                 typed = {k: f[k] for k in FIELD_KEYS} | {"nullable": nullable or f["nullable"]}
-            out.append(typed | {"missing_in": missing, "empty_in": empty, "unknown": f is None} | ({"widened": widened} if self.widen else {}))
+            recorded = {"empty_types": self._empty_types(name)} if empty else {}  # 0009 B3: what the empty files were written as
+            out.append(typed | {"missing_in": missing, "empty_in": empty} | recorded | {"unknown": f is None} | ({"widened": widened} if self.widen else {}))
         return out
+
+    def _empty_types(self, name: str) -> list[str]:
+        """The distinct types of the files where the column is empty, sorted, an equivalent notation (I1) listed once in the spelling that came first."""
+        return [_type_name(*t) for t in sorted(_distinct(self.empties[name]), key=lambda t: (t[0], t[1] or ""))]
 
     def widenings(self) -> list[dict[str, Any]]:
         """W3: ``[{column, from: [type names], to: "STRING"}]``, in the order of the columns."""
@@ -902,13 +925,13 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
     except _Halt as h:
         finding.update(status=h.status, reason=h.reason, partition_keys=[], files=[], fields=[])
         if as_format == "parquet-group":
-            finding.update(sample=None, conflicts=h.conflicts)
+            finding.update(sample=None, conflicts=h.conflicts, selection=pattern)
             if widen:
                 finding["widened"] = []
     else:
         finding.update(status="verified", reason=None, partition_keys=keys, files=paths if as_format in TABLES else [f for f, _ in files], fields=fields)
         if as_format == "parquet-group":
-            finding.update(sample=None, conflicts=[])
+            finding.update(sample=None, conflicts=[], selection=pattern)
             widened = union.widenings()
             if widen:
                 finding["widened"] = widened
@@ -932,7 +955,7 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     if type(doc.get("version")) is not int:
         raise ValueError("finding needs an integer version")
     version = doc["version"]
-    exact_keys(doc, FINDING_KEYS + (("binding",) if version == 2 else ()), ("sample", "conflicts", "widened") if version == 2 else (), "finding")
+    exact_keys(doc, FINDING_KEYS + (("binding",) if version == 2 else ()), ("sample", "conflicts", "widened", "selection") if version == 2 else (), "finding")
     if version not in (1, 2) or expect(doc, "type", str) != "inspection":
         raise ValueError("unsupported finding version or type")
     expect(doc, "generated", str)
@@ -944,8 +967,10 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("finding needs a supported kind and a valid dataset name")
     if not safe_path(path, directory=kind != "file") or (kind == "file" and not path.lower().endswith(".parquet")):
         raise ValueError("finding path does not fit its kind")
-    if ("sample" in doc or "conflicts" in doc or "widened" in doc) and kind != "parquet-group":
-        raise ValueError("only a finding of a Parquet group carries sample, conflicts and widened")
+    if ("sample" in doc or "conflicts" in doc or "widened" in doc or "selection" in doc) and kind != "parquet-group":
+        raise ValueError("only a finding of a Parquet group carries sample, conflicts, widened and selection")
+    if "selection" in doc and expect(doc, "selection", str, none=True) == "":
+        raise ValueError("selection is the glob of the files selected, or null for the whole group")
     status = expect(doc, "status", str)
     if status == "sampled":
         raise ValueError("a sampled finding describes only the files read and binds nothing: it is not valid offline and not exportable")
@@ -1117,7 +1142,7 @@ def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str, read
     wherever it is present is ``unknown`` and has no type (E3). A finding of 0.4.0 or earlier has none of these."""
     names: set[str] = set()
     for f in fields:
-        exact_keys(f, FIELD_KEYS, ("missing_in", "empty_in", "unknown", "widened") if kind == "parquet-group" else (), "field")
+        exact_keys(f, FIELD_KEYS, ("missing_in", "empty_in", "empty_types", "unknown", "widened") if kind == "parquet-group" else (), "field")
         column = expect(f, "name", str)
         unknown = expect(f, "unknown", bool) if "unknown" in f else False
         physical, datatype = expect(f, "physical", str, none=unknown), expect(f, "datatype", str, none=unknown)
@@ -1131,6 +1156,8 @@ def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str, read
         empty = expect(f, "empty_in", int) if "empty_in" in f else 0
         if not 0 <= empty <= read - missing or (empty > 0 and not nullable) or (empty == read - missing) != unknown:
             raise ValueError("empty_in counts files that have the column, only a nullable column is empty somewhere, and a column is unknown exactly when it is empty wherever it is present")
+        if "empty_types" in f:
+            _check_empty_types(f["empty_types"], empty)
         if "widened" in f and (expect(f, "widened", bool) and (unknown or (physical, logical, datatype) != ("BYTE_ARRAY", "STRING", "String"))):
             raise ValueError("a widened column is a string")
         if unknown and (physical is not None or logical is not None or datatype is not None):
@@ -1145,6 +1172,16 @@ def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str, read
                 raise ValueError(f"field {column!r}: datatype does not follow from its table type")
         elif map_datatype(physical, logical) != datatype:
             raise ValueError(f"field {column!r}: datatype does not follow from its Parquet types")
+
+
+def _check_empty_types(types: Any, empty: int) -> None:
+    """0009 B3: the types of the files where the column is empty: at most one per empty file, sorted, each in the
+    footer's syntax and no notation of a signed full-width integer twice (I1)."""
+    if not isinstance(types, list) or not 0 < len(types) <= empty or not all(type(t) is str for t in types):
+        raise ValueError("empty_types lists the types of the empty files: at least one, at most one per empty file (empty_in)")
+    pairs = [type_pair(t) for t in types]
+    if len({_canonical(p) for p in pairs}) != len(pairs) or pairs != sorted(pairs, key=lambda t: (t[0], t[1] or "")) or [_type_name(*p) for p in pairs] != types:
+        raise ValueError("empty_types are distinct (the two notations of a signed full-width integer are one type), sorted and written canonically")
 
 
 def _check_hive_binding(path: str, keys: list[str], files: list[str]) -> None:
