@@ -663,6 +663,22 @@ def _name(rel: str) -> str:
     return rel.rpartition("/")[2]
 
 
+def _canonical(t: tuple[str, str | None]) -> tuple[str, str | None]:
+    """I1: the one spelling of a type for comparing. A signed full-width integer is written ``INT32``/``INT64``
+    without annotation by some writers and with ``INTEGER(32|64,true)`` by others: the same type. Only a comparison
+    uses this; a finding keeps the spelling of the file it names."""
+    physical, logical = t
+    return (physical, f"INTEGER({physical[3:]},true)") if logical is None and physical in ("INT32", "INT64") else t
+
+
+def _distinct(types: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+    """The types without equivalent repeats, each in the spelling that came first."""
+    first: dict[tuple[str, str | None], tuple[str, str | None]] = {}
+    for t in types:
+        first.setdefault(_canonical(t), t)
+    return list(first.values())
+
+
 def _may_widen(types: set[tuple[str, str | None]]) -> bool:
     """W2: only numbers, booleans and at most one string type (an integer annotation counts as a number)."""
     kinds = [map_datatype(*t) for t in types]
@@ -702,7 +718,7 @@ class _Union:
 
     def _collide(self, name: str, file: str, field: dict[str, Any]) -> None:
         own, state = (field["physical"], field["logical"]), field["empty"]
-        others = [(t, states) for t, states in self.kinds[name].items() if t != own]
+        others = [(t, states) for t, states in self.kinds[name].items() if _canonical(t) != _canonical(own)]
         typed = [(t, states) for t, states in others if False in states]
         if state is False and not (self.widen and _may_widen({t for t, _ in typed} | {own})):
             for t, states in typed:
@@ -739,12 +755,13 @@ class _Union:
         """W2, after the last file: numbers and booleans of one column that no string joined are a type conflict after all."""
         for name in self.order:
             typed = [(t, states[False]) for t, states in self.kinds[name].items() if False in states]
+            typed = [(t, f) for t, f in typed if t in _distinct([t for t, _ in typed])]
             if len(typed) > 1 and not _widens({t for t, _ in typed}):
                 raise _conflict(name, typed[0], typed[1])
 
     def _sources(self, name: str) -> list[tuple[str, str | None]]:
         """W2: the number and boolean types of a column that a string widened, sorted; empty when nothing was widened."""
-        typed = [t for t, states in self.kinds[name].items() if False in states]
+        typed = _distinct([t for t, states in self.kinds[name].items() if False in states])
         return sorted(t for t in typed if map_datatype(*t) != "String") if len(typed) > 1 else []
 
     def fields(self) -> list[dict[str, Any]]:
