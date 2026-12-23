@@ -299,14 +299,14 @@ def _find(args: argparse.Namespace) -> int:
 
 
 def _export(args: argparse.Namespace) -> int:
-    only_duckdb = [args.root, args.deadline, args.call_timeout, *(getattr(args, dest) for dest in CONNECTION_DESTS)]
+    only_duckdb = _duckdb_options(args)
     if args.kind == "duckdb":
         if args.model is not None or args.bind:
             raise ValueError("--model and --bind belong to export ossie")
         return _export_duckdb(args)
     if args.model is None:
         raise ValueError("export ossie needs --model")
-    if any(value not in (None, False) for value in only_duckdb):
+    if only_duckdb:
         raise ValueError("--root, the connection options and the budgets belong to export duckdb")
     documents.check_target(args.out, None)
     findings = [documents.load_document(path) for path in args.findings]
@@ -316,13 +316,18 @@ def _export(args: argparse.Namespace) -> int:
     return 0
 
 
-def _outside_local_roots(out: str, findings: list[dict[str, Any]]) -> None:
+def _outside_local_roots(out: str, findings: list[dict[str, Any]], compare: str = "name") -> None:
     for finding in findings:  # offline: every local root a finding names is a source the target must stay outside of
         if finding["connection"]["store"] == "file":
-            documents.check_target(out, Path(finding["root"]))  # canonical: validate_finding ran inside the export
+            documents.check_target(out, Path(finding["root"]), compare=compare)  # canonical: validate_finding ran inside the export
 
 
 CONNECTION_DESTS = ("connection_ref", "endpoint_url", "allow_http", "region", "access_key_id", "secret_access_key", "session_token", "secret_access_key_stdin", "profile", "auth", "account")
+
+
+def _duckdb_options(args: argparse.Namespace) -> list[Any]:
+    """The options only a .duckdb file takes that were given: by identity, so that ``--deadline 0`` is given (``0 == False``)."""
+    return [v for v in (args.root, args.deadline, args.call_timeout, *(getattr(args, dest) for dest in CONNECTION_DESTS)) if v is not None and v is not False]
 
 
 def _export_duckdb(args: argparse.Namespace) -> int:
@@ -331,18 +336,17 @@ def _export_duckdb(args: argparse.Namespace) -> int:
         raise ValueError("export duckdb needs --out ending in .sql or .duckdb, or - for the script on stdout")
     documents.check_target(args.out, None)
     database = suffix == ".duckdb"
-    given = [args.root, args.deadline, args.call_timeout, *(getattr(args, dest) for dest in CONNECTION_DESTS)]
-    if not database and any(value not in (None, False) for value in given):
+    if not database and _duckdb_options(args):
         raise ValueError("--root, the connection options and the budgets belong to a .duckdb file: a script is written from the findings alone")
     findings = [documents.load_document(path) for path in args.findings]
     if not database:
         script = export_sql(findings, unknown=args.unknown)
-        _outside_local_roots(args.out, findings)
-        documents.write_output(args.out, script, source=None)
+        _outside_local_roots(args.out, findings, "case")  # offline: the lake is not looked at, so the spelling is compared ignoring case
+        documents.write_output(args.out, script, source=None, linked=True)
         return 0
-    if args.root is None and any(value not in (None, False) for value in (getattr(args, dest) for dest in CONNECTION_DESTS)):
-        raise ValueError("the connection options need --root")
-    spec = plan_root(args.root, **_connection(args)) if args.root is not None else None
+    if args.root is None:
+        raise ValueError("a .duckdb file needs --root and the connection options of the inspection: neither a root nor an endpoint comes from a finding alone")
+    spec = plan_root(args.root, **_connection(args))
     left_out = write_duckdb(
         findings, args.out, spec=spec, unknown=args.unknown,
         deadline_s=120.0 if args.deadline is None else args.deadline, call_timeout_s=30.0 if args.call_timeout is None else args.call_timeout,

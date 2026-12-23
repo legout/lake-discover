@@ -72,6 +72,7 @@ class LoopS3:
 
     def __init__(self, objects: dict[str, bytes], secrets: dict[str, str] | None = None):
         self.objects, self.secrets, self.requests, self.rules = objects, secrets or {}, [], {}
+        self.enforce = False  # True: a request signed with another secret than the registered one is answered 403
         self.server: asyncio.AbstractServer | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.port = 0
@@ -90,12 +91,22 @@ class LoopS3:
                     entry["signature_ok"] = sigv4_ok(method, target, headers, self.secrets[m.group(1)]) if m.group(1) in self.secrets else None
                 entry["at"] = time.time()
                 self.requests.append(entry)
+                if self.enforce and entry.get("signature_ok") is False:
+                    cw.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: " + str(len(DENIED)).encode() + b"\r\nConnection: close\r\n\r\n" + DENIED)
+                    await cw.drain()
+                    entry["status"] = 403
+                    return
                 for needle, (action, arg) in self.rules.items():  # "!GET /x" matches exactly, any other needle is a substring
                     if (needle[1:] == f"{method} {entry['target']}" if needle.startswith("!") else needle in f"{method} {entry['target']}"):
                         if action == "deny":
                             cw.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: " + str(len(DENIED)).encode() + b"\r\nConnection: close\r\n\r\n" + DENIED)
                             await cw.drain()
                             entry["status"] = 403
+                            return
+                        if action == "error":
+                            cw.write(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            await cw.drain()
+                            entry["status"] = 500
                             return
                         await asyncio.sleep(arg)
                 status, head, body = self.answer(method, entry["target"], headers)

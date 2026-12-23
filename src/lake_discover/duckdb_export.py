@@ -52,6 +52,11 @@ def _string(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
+def _column(name: str, *, widened: bool = False) -> str:
+    qualified = "q." + _identifier(name)
+    return f"{'CAST(' + qualified + ' AS VARCHAR)' if widened else qualified} AS {_identifier(name)}"
+
+
 def _hive_keys_above(finding: dict[str, Any]) -> set[str]:
     """The ``name=value`` folders in the root and in the path above the dataset, as lower-case names: DuckDB reads them as columns."""
     root, path = finding["root"], finding["path"]
@@ -78,6 +83,8 @@ def _view(finding: dict[str, Any], unknown: str) -> View:
         raise ValueError(f"cannot export dataset {name!r}: its root, path, partition folders or file names hold a character that DuckDB reads as a glob (* ? [), or, in S3, as a query (#); nothing is exported")
     hive = kind == "hive"
     if hive:
+        if any("\\" in text for text in (root, *files)):
+            raise ValueError(f"cannot export dataset {name!r}: its root, path or partition folders hold a backslash, and DuckDB would read another key value from them; nothing is exported")
         if len({k.lower() for k in keys}) != len(keys):
             raise ValueError(f"cannot export dataset {name!r}: two partition keys differ only in letter case; nothing is exported")
         taken = {k.lower() for k in keys} | {f["name"].lower() for f in finding["fields"]}
@@ -93,14 +100,15 @@ def _view(finding: dict[str, Any], unknown: str) -> View:
             raise ValueError(f"column {f['name']!r} of dataset {name!r} is empty in every file read: its type is undetermined; nothing is exported")
         if kind != "delta":
             check_lossless(finding, f, "export")
-        quoted = _identifier(f["name"])
-        columns.append(f"CAST({quoted} AS VARCHAR) AS {quoted}" if f.get("widened") else quoted)
+        columns.append(_column(f["name"], widened=bool(f.get("widened"))))
     if not columns:
         raise ValueError(f"dataset {name!r} has no column with a type; nothing is exported")
     options = "union_by_name=true, hive_partitioning=" + ("true, hive_types={" + ", ".join(f"{_string(k)}: 'VARCHAR'" for k in keys) + "}" if hive else "false")
-    columns += [_identifier(k) for k in keys] if hive else []
+    columns += [_column(k) for k in keys] if hive else []
     listing = ", ".join(_string(base + f) for f in files)
-    return View(name, f"CREATE VIEW {_identifier(name)} AS SELECT {', '.join(columns)} FROM read_parquet([{listing}], {options});", store, left_out)
+    # the columns are taken from ``SELECT *`` of the reader, never from the reader itself: a name that no file has would otherwise
+    # be answered by one of DuckDB's virtual columns (filename, file_row_number, file_index) instead of failing
+    return View(name, f"CREATE VIEW {_identifier(name)} AS SELECT {', '.join(columns)} FROM (SELECT * FROM read_parquet([{listing}], {options})) AS q;", store, left_out)
 
 
 def plan(findings: list[dict[str, Any]], unknown: str = "error") -> list[View]:
@@ -150,11 +158,25 @@ def load_duckdb() -> Any:
 def _check_match(findings: list[dict[str, Any]], spec: RootSpec | None) -> None:
     """K5: the caller names the root and the connection; they must be the ones of every finding. An endpoint never comes from a finding alone."""
     if spec is None:
-        if any(f["connection"]["store"] != "file" for f in findings):
-            raise ValueError("a finding of an S3 root needs --root and the connection options of its inspection: an endpoint never comes from a finding alone")
-        return
-    if any(f["root"] != spec.root or f["connection"]["store"] != spec.store or f["connection"]["endpoint"] != spec.connection["endpoint"] for f in findings):
+        raise ValueError("a .duckdb file needs --root and the connection options of the inspection: neither a root nor an endpoint comes from a finding alone")
+    if any(f["root"] != spec.root or f["connection"] != spec.connection for f in findings):  # the whole connection, as inspect compares it
         raise ValueError("--root and the connection options must match the root and the connection of every finding")
+
+
+def _no_links(findings: list[dict[str, Any]]) -> None:
+    """A local file or folder of a finding that is a symbolic link now was not one when it was checked: nothing is read through it."""
+    seen: set[Path] = set()
+    for finding in findings:
+        if finding["connection"]["store"] != "file":
+            continue
+        for file in finding["files"]:
+            current = Path(finding["root"])
+            for part in file.split("/"):
+                current = current / part
+                if current not in seen:
+                    seen.add(current)
+                    if current.is_symlink():
+                        raise ValueError("a file or folder of a finding is a symbolic link now: inspect it again; nothing is written")
 
 
 def _scrub(text: str, hidden: list[str]) -> str:
@@ -165,16 +187,25 @@ def _scrub(text: str, hidden: list[str]) -> str:
 
 
 class _Budget:
-    """Every statement runs under the remaining deadline and the call timeout: DuckDB is interrupted when the limit is reached."""
+    """Every statement runs under the remaining deadline and the call timeout: DuckDB is interrupted when the limit is reached, and
+    the time is read again after the statement (one that cannot be interrupted, or a fast one, is held to the same limits)."""
 
-    def __init__(self, duckdb: Any, con: Any, deadline_s: float, call_timeout_s: float, hidden: list[str]):
-        self.duckdb, self.con, self.deadline_s, self.call_timeout_s, self.hidden, self.t0 = duckdb, con, deadline_s, call_timeout_s, hidden, time.monotonic()
+    def __init__(self, duckdb: Any, con: Any, deadline_s: float, call_timeout_s: float, hidden: list[str], t0: float):
+        self.duckdb, self.con, self.deadline_s, self.call_timeout_s, self.hidden, self.t0 = duckdb, con, deadline_s, call_timeout_s, hidden, t0
+
+    def remaining(self) -> float:
+        return self.deadline_s - (time.monotonic() - self.t0)
+
+    def over(self, started: float | None = None) -> None:
+        if started is not None and time.monotonic() - started > self.call_timeout_s:
+            raise CatalogError(f"a statement took longer than the call timeout of {self.call_timeout_s:g} s; nothing is written")
+        if self.remaining() <= 0:
+            raise CatalogError(f"the deadline of {self.deadline_s:g} s is exhausted; nothing is written")
 
     def run(self, sql: str, params: list[Any] | None = None) -> None:
-        remaining = self.deadline_s - (time.monotonic() - self.t0)
-        if remaining <= 0:
-            raise CatalogError(f"the deadline of {self.deadline_s:g} s is exhausted; nothing is written")
-        limit = min(self.call_timeout_s, remaining)
+        self.over()
+        started = time.monotonic()
+        limit = min(self.call_timeout_s, self.remaining())
         timer = threading.Timer(limit, self.con.interrupt)
         timer.start()
         try:
@@ -186,14 +217,32 @@ class _Budget:
             raise DuckdbFailed(f"DuckDB failed ({_scrub(str(e), self.hidden)}); nothing is written") from None
         finally:
             timer.cancel()
+        self.over(started)
 
 
-def _secret(spec: RootSpec) -> tuple[str, list[Any], list[str]]:
+def _credentials(spec: RootSpec, limit: float) -> dict[str, Any]:
+    """The S3 credentials of the caller's connection, resolved within ``limit`` seconds (the SDK may start a process or ask a service)."""
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["ok"] = spec.credentials()
+        except Exception as e:  # the SDK's text may name files, roles or outputs: the class only
+            box["error"] = type(e).__name__
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(max(limit, 0.0))
+    if thread.is_alive():
+        raise CatalogError(f"the S3 credentials were not resolved within {limit:g} s (the deadline or the call timeout); nothing is written")
+    if "error" in box:
+        raise CatalogError(f"the S3 credentials could not be resolved ({box['error']}); nothing is written")
+    return box["ok"]
+
+
+def _secret(spec: RootSpec, limit: float) -> tuple[str, list[Any], list[str]]:
     """The statement that creates the S3 secret in memory, its bound parameters, and the values no message may show."""
-    try:
-        credential = spec.credentials()
-    except Exception as e:  # the SDK's text may name files, roles or outputs: the class only
-        raise CatalogError(f"the S3 credentials could not be resolved ({type(e).__name__}); nothing is written") from None
+    credential = _credentials(spec, limit)
     options, params = ["TYPE s3", "KEY_ID ?", "SECRET ?"], [credential["access_key_id"], credential["secret_access_key"]]
     hidden = [*params]
     if credential.get("token"):
@@ -215,18 +264,25 @@ def _secret(spec: RootSpec) -> tuple[str, list[Any], list[str]]:
 def write_duckdb(findings: list[dict[str, Any]], out: str, *, spec: RootSpec | None, unknown: str = "error", deadline_s: float = 120.0, call_timeout_s: float = 30.0) -> list[str]:
     """Build the views into a new DuckDB file (0011 K1, K5) and return the columns left out. The file is made beside the target
     and put in its place only after everything worked, never over another file; the temporary file and its log are always removed."""
+    t0 = time.monotonic()
     validate_budget(max_calls=1, max_depth=0, concurrency=1, deadline_s=deadline_s, call_timeout_s=call_timeout_s)
     views = plan(findings, unknown)
     _check_match(findings, spec)
     for finding in findings:
         if finding["connection"]["store"] == "file":
-            documents.check_target(out, Path(finding["root"]))
-    documents.check_target(out, spec.local if spec else None)
+            documents.check_target(out, Path(finding["root"]), compare="identity")
+    documents.check_target(out, spec.local if spec else None, compare="identity")
     target = Path(out)
     parent = target.parent
     if not parent.is_dir():
         raise ValueError("the directory of the output does not exist")
-    sql_for_secret = _secret(spec) if spec is not None and spec.store == "s3" and any(v.store == "s3" for v in views) else None
+    wal = Path(str(target) + ".wal")
+    if wal.exists() or wal.is_symlink():
+        raise ValueError("a write-ahead log named like the output exists: DuckDB would replay it into the new file; remove it or choose another output")
+    _no_links(findings)
+    sql_for_secret = None
+    if spec is not None and spec.store == "s3" and any(v.store == "s3" for v in views):
+        sql_for_secret = _secret(spec, min(call_timeout_s, deadline_s - (time.monotonic() - t0)))
     duckdb = load_duckdb()
     tmp = parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
     try:
@@ -236,7 +292,7 @@ def write_duckdb(findings: list[dict[str, Any]], out: str, *, spec: RootSpec | N
             raise CatalogError(f"DuckDB cannot create the file ({_scrub(str(e), [])}); nothing is written") from None
         try:
             hidden = sql_for_secret[2] if sql_for_secret else []
-            budget = _Budget(duckdb, con, deadline_s, call_timeout_s, hidden)
+            budget = _Budget(duckdb, con, deadline_s, call_timeout_s, hidden, t0)
             if sql_for_secret:
                 try:
                     budget.run("LOAD httpfs")  # never INSTALL: nothing is downloaded
@@ -249,6 +305,7 @@ def write_duckdb(findings: list[dict[str, Any]], out: str, *, spec: RootSpec | N
         finally:
             with contextlib.suppress(Exception):
                 con.close()
+        budget.over()  # the time the file took to close counts too
         try:
             os.link(tmp, target)  # never over an existing file
         except FileExistsError:

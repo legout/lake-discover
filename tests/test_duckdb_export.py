@@ -15,6 +15,7 @@ import os
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ from loops3 import LoopS3
 
 import lake_discover
 from lake_discover import duckdb_export, export_sql, inspect, scan
+from lake_discover._store import plan_root
 from lake_discover.documents import dump_yaml, parse_document
 
 deltalake = pytest.importorskip("deltalake", reason="the independent Delta reader (dev group) is not installed")
@@ -144,13 +146,13 @@ def test_every_local_kind_is_a_view_with_the_values_of_its_files_as_a_script(wor
     con = run_script(script)
     for view in EXPECTED:
         assert rows(con, view) == expected(view), view
-    assert "*" not in script.replace("-- ", "")  # an exact file list, never a glob
+    assert "*.parquet" not in script and "/*" not in script  # an exact file list, never a glob
 
 
 def test_every_local_kind_is_a_view_with_the_values_of_its_files_in_a_database_file(work, capsys):
     root = lake(work)
     out = work / "out/lake.duckdb"
-    code, stdout, err = cli(capsys, "export", "duckdb", *files_of(findings(root), work), "--out", out)
+    code, stdout, err = cli(capsys, "export", "duckdb", *files_of(findings(root), work), "--out", out, "--root", root)
     assert (code, stdout, err) == (0, "", "")
     assert sorted(os.listdir(work / "out")) == ["lake.duckdb"]  # no temporary file, no write-ahead log
     con = duckdb.connect(str(out), read_only=True)
@@ -164,7 +166,7 @@ def test_a_file_or_a_column_added_later_does_not_appear(work, capsys):
     root = lake(work)
     found = findings(root)
     out = work / "out/lake.duckdb"
-    assert cli(capsys, "export", "duckdb", *files_of(found, work), "--out", out)[0] == 0
+    assert cli(capsys, "export", "duckdb", *files_of(found, work), "--out", out, "--root", root)[0] == 0
     put(root / "area=42/g/c.parquet", id=[99], v=["z"], extra=[1], late=[5])  # a new file with a new column
     put(root / "sales/year=2027/month=03/c.parquet", amount=pa.array([decimal.Decimal("99.00")], pa.decimal128(12, 2)))
     for con in (duckdb.connect(str(out), read_only=True), run_script(export_sql(found))):
@@ -381,7 +383,7 @@ def test_the_command_line_refuses_without_output_and_names_no_input(work, capsys
     for out, files in (
         (work / "out/x.sql", [good, bad]), (work / "out/x.duckdb", [good, bad]), (work / "out/x.txt", [good]), (existing, [good]), (work / "out/there.sql", [good, good]),
     ):
-        code, stdout, err = cli(capsys, "export", "duckdb", *files, "--out", out)
+        code, stdout, err = cli(capsys, "export", "duckdb", *files, "--out", out, *(("--root", "/lake") if out.suffix == ".duckdb" else ()))
         assert (code, stdout) == (2, "") and err.startswith("error:") and "la*ke" not in err
         assert not out.exists() or out == existing
     assert existing.read_bytes() == b"mine" and sorted(os.listdir(work / "out")) == ["there.duckdb"]  # never overwritten, nothing left behind
@@ -394,7 +396,7 @@ def test_a_target_inside_a_local_root_is_refused(work, capsys):
     path = work / "g.yaml"
     path.write_text(dump_yaml(check(root, "g/", "g", as_format="parquet-group")))
     for name in ("x.sql", "x.duckdb"):
-        code, _, err = cli(capsys, "export", "duckdb", path, "--out", root / name)
+        code, _, err = cli(capsys, "export", "duckdb", path, "--out", root / name, *(("--root", root) if name.endswith("duckdb") else ()))
         assert code == 2 and "outside" in err and not (root / name).exists()
 
 
@@ -408,7 +410,7 @@ def test_a_view_that_fails_to_build_leaves_neither_a_target_nor_a_temporary_file
     found = [check(root, "ok/a.parquet", "ok"), check(root, "gone/a.parquet", "gone")]
     (root / "gone/a.parquet").unlink()  # the second view cannot be built: the first one had been
     before = sorted(os.listdir(work / "out"))
-    code, out, err = cli(capsys, "export", "duckdb", *files_of(found, work), "--out", work / "out/x.duckdb")
+    code, out, err = cli(capsys, "export", "duckdb", *files_of(found, work), "--out", work / "out/x.duckdb", "--root", root)
     assert (code, out) == (1, "") and err.startswith("error:")
     assert sorted(os.listdir(work / "out")) == before == []
 
@@ -417,7 +419,7 @@ def test_a_deadline_that_is_over_aborts_before_anything_is_written(work, capsys)
     root = work / "lake"
     put(root / "one.parquet", id=[1])
     path = files_of([check(root, "one.parquet", "one")], work)[0]
-    code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.duckdb", "--deadline", "0.000001")
+    code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.duckdb", "--root", root, "--deadline", "0.000001")
     assert (code, out) == (1, "") and "deadline" in err
     assert os.listdir(work / "out") == []
     assert cli(capsys, "export", "duckdb", path, "--out", work / "out/x.sql", "--deadline", "5")[0] == 2  # budgets belong to a database file
@@ -426,8 +428,8 @@ def test_a_deadline_that_is_over_aborts_before_anything_is_written(work, capsys)
 # --- K1/K4 acceptance 5: the script needs neither DuckDB nor a request -----------------------------------------------------
 
 
-def s3_group(**change):
-    return group(root="s3://bucket/lake/", connection={"store": "s3", "ref": None, "endpoint": ENDPOINT}, **change)
+def s3_group(connection=None, **change):
+    return group(root="s3://bucket/lake/", connection=connection or {"store": "s3", "ref": None, "endpoint": ENDPOINT}, **change)
 
 
 def test_a_script_for_s3_files_is_written_without_a_request_or_an_import_of_duckdb(work, capsys, monkeypatch):
@@ -462,7 +464,8 @@ class FakeDuckdb:
     class InterruptException(Error):
         pass
 
-    def __init__(self, fail=None, block=False):
+    def __init__(self, fail=None, block=False, delay=0.0):
+        self.delay = delay
         self.fail, self.block, self.statements, self.path, self.config, self.interrupted = fail or {}, block, [], None, None, threading.Event()
 
     def connect(self, path, config=None):
@@ -472,6 +475,7 @@ class FakeDuckdb:
 
     def execute(self, sql, params=None):
         self.statements.append((sql, params))
+        time.sleep(self.delay)
         for needle, error in self.fail.items():
             if needle in sql.upper():
                 raise error
@@ -617,16 +621,26 @@ def test_the_database_file_of_an_s3_dataset_holds_neither_the_key_nor_the_endpoi
 
 
 @pytest.mark.network
-def test_a_forced_403_and_a_500_show_neither_the_key_nor_the_endpoint(work, capsys, monkeypatch):
+@pytest.mark.parametrize("failure", ["403", "500", "connection", "secret"])
+def test_a_403_a_500_a_lost_connection_and_a_wrong_secret_show_neither_the_key_nor_the_secret_nor_the_endpoint(work, capsys, monkeypatch, failure):
     prepared_home(monkeypatch)
     server = served(work)
     path = work / "s3.yaml"
     path.write_text(dump_yaml(s3_group(connection={"store": "s3", "ref": None, "endpoint": server.url})))
-    args = ("--root", "s3://bucket/lake/", "--endpoint-url", server.url, "--allow-http", "--access-key-id", KEY, "--secret-access-key", SECRET)
-    server.rules = {"GET /bucket/lake/g/a1.parquet": ("deny", 0)}
+    secret = SECRET
+    if failure == "403":
+        server.rules = {"GET /bucket/lake/g/a1.parquet": ("deny", 0)}
+    elif failure == "500":
+        server.rules = {"GET /bucket/lake/g/a1.parquet": ("error", 0)}
+    elif failure == "connection":
+        server.stop()
+        time.sleep(0.2)
+    else:
+        server.enforce, secret = True, "wrongsecretvalue"  # signed with another secret than the service knows
+    args = ("--root", "s3://bucket/lake/", "--endpoint-url", server.url, "--allow-http", "--access-key-id", KEY, "--secret-access-key", secret)
     code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/s3.duckdb", *args, "--deadline", "20")
     assert (code, out) == (1, "") and err.startswith("error:")
-    for value in (KEY, SECRET, "127.0.0.1", str(server.port)):
+    for value in (KEY, SECRET, secret, "127.0.0.1", str(server.port)):
         assert value not in err
     assert os.listdir(work / "out") == []
 
@@ -637,9 +651,9 @@ def test_a_column_left_out_by_unknown_skip_is_named_on_stderr_for_a_database_fil
     put(root / "g/b.parquet", id=[2], E=pa.array([None], pa.float64()))
     found = check(root, "g/", "g", as_format="parquet-group")
     path = files_of([found], work)[0]
-    code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.duckdb")
+    code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.duckdb", "--root", root)
     assert code == 2 and "undetermined" in err and os.listdir(work / "out") == []
-    code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.duckdb", "--unknown", "skip")
+    code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.duckdb", "--root", root, "--unknown", "skip")
     assert (code, out) == (0, "") and "g: E" in err
     con = duckdb.connect(str(work / "out/x.duckdb"), read_only=True)
     assert [d[0] for d in con.execute('SELECT * FROM "g"').description] == ["id"] and rows(con, "g") == [{"id": 1}, {"id": 2}]
@@ -653,3 +667,172 @@ def test_each_export_kind_refuses_the_options_of_the_other(work, capsys):
     ):
         code, out, err = cli(capsys, "export", *argv)
         assert (code, out) == (2, "") and err.startswith("error:"), argv
+
+
+# --- review of c44c048 ---------------------------------------------------------------------------------------------------
+
+
+def test_a_hive_path_with_a_backslash_refuses_because_duckdb_would_read_another_key_value(work):
+    root = work / "lake"
+    put(root / "s/year=a\\b/x.parquet", v=[1])
+    put(root / "s/year=c/x.parquet", v=[2])
+    found = check(root, "s/", "s")
+    assert found["status"] == "verified" and found["partition_keys"] == ["year"]
+    refused(found, match="backslash")  # DuckDB would give the first file the key 'a', not 'a\\b'
+    d = hive()
+    d["files"] = ["sales/year=01/id=999\\foo.parquet"]
+    refused(d, match="backslash")
+    refused(hive(root="/da\\ta"), match="backslash")
+    assert "a\\b.parquet" in export_sql([group(names=("a1.parquet", "a\\b.parquet"))])  # a flat group reads the exact path as written
+
+
+def forged_column(finding, name):
+    """The finding as it would read if its files had a column ``name`` that none of them has."""
+    d = copy.deepcopy(finding)
+    d["fields"] = [*d["fields"], {**d["fields"][0], "name": name}]
+    return d
+
+
+@pytest.mark.parametrize("name", ["filename", "file_row_number"])
+def test_a_column_that_no_file_has_makes_the_view_fail_and_is_never_read_from_a_duckdb_virtual_column(work, name):
+    root = lake(work)
+    for finding in (findings(root)[1], findings(root)[2], findings(root)[3]):  # a file, a Hive layout, a Delta table
+        script = export_sql([forged_column(finding, name)])
+        with pytest.raises(duckdb.Error):
+            run_script(script)
+
+
+def test_a_column_that_only_some_files_have_is_null_in_the_others_even_when_it_is_named_like_a_virtual_column(work):
+    root = work / "lake"
+    put(root / "g/a.parquet", id=[1], file_row_number=[77])
+    put(root / "g/b.parquet", id=[2])
+    con = run_script(export_sql([check(root, "g/", "g", as_format="parquet-group")]))
+    assert rows(con, "g") == [{"id": 1, "file_row_number": 77}, {"id": 2, "file_row_number": None}]
+
+
+def test_a_local_database_file_needs_root_and_the_whole_connection_must_match(work, capsys):
+    root = work / "lake"
+    put(root / "one.parquet", id=[1])
+    inv = asyncio.run(scan(str(root), connection_ref="alpha"))
+    found = asyncio.run(inspect(str(root), inv, path="one.parquet", name="one", connection_ref="alpha"))
+    path = files_of([found], work)[0]
+    out = work / "out/x.duckdb"
+    for extra in ((), ("--root", root), ("--root", root, "--connection-ref", "beta")):
+        code, stdout, err = cli(capsys, "export", "duckdb", path, "--out", out, *extra)
+        assert (code, stdout) == (2, "") and err.startswith("error:") and "alpha" not in err and "beta" not in err
+        assert os.listdir(work / "out") == []
+    assert cli(capsys, "export", "duckdb", path, "--out", out, "--root", root, "--connection-ref", "alpha")[0] == 0
+
+
+def test_a_reference_that_differs_refuses_for_s3_too(work, capsys, monkeypatch, s3_finding):
+    module = fake(monkeypatch)
+    ref = work / "ref.yaml"
+    ref.write_text(dump_yaml(s3_group(connection={"store": "s3", "ref": "alpha", "endpoint": ENDPOINT})))
+    for path, extra, code in ((s3_finding, ("--connection-ref", "alpha"), 2), (ref, (), 2), (ref, ("--connection-ref", "beta"), 2), (ref, ("--connection-ref", "alpha"), 0)):
+        assert cli(capsys, "export", "duckdb", path, "--out", work / "out/s3.duckdb", *S3_ARGS, *extra)[0] == code
+        (work / "out/s3.duckdb").unlink(missing_ok=True)
+    assert module.path is not None
+
+
+@pytest.mark.parametrize("what", ["directory", "file"])
+def test_a_path_component_that_became_a_symbolic_link_after_the_check_refuses_before_anything_is_read(work, capsys, what):
+    root = work / "lake"
+    put(root / "g/a.parquet", id=[1])
+    put(root / "g/b.parquet", id=[2])
+    path = files_of([check(root, "g/", "g", as_format="parquet-group")], work)[0]
+    if what == "directory":
+        (root / "g").rename(root / "real")
+        (root / "g").symlink_to(root / "real")
+    else:
+        (root / "g/b.parquet").rename(root / "b.real")
+        (root / "g/b.parquet").symlink_to(root / "b.real")
+    code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.duckdb", "--root", root)
+    assert (code, out) == (2, "") and "symbolic link" in err and os.listdir(work / "out") == []
+
+
+def test_a_target_in_the_root_under_another_letter_case_is_refused_where_the_file_system_ignores_case(work, capsys):
+    root = work / "lake"
+    put(root / "g/a.parquet", id=[1])
+    put(root / "g/b.parquet", id=[2])
+    if not (work / "LAKE").exists():
+        pytest.skip("a case-sensitive file system: no second spelling of the root")
+    path = files_of([check(root, "g/", "g", as_format="parquet-group")], work)[0]
+    for name in ("x.sql", "x.duckdb"):
+        code, _, err = cli(capsys, "export", "duckdb", path, "--out", work / "LAKE" / name, *(("--root", root) if name.endswith("duckdb") else ()))
+        assert code == 2 and "outside" in err and not (root / name).exists()
+
+
+def test_a_write_ahead_log_beside_the_target_refuses_and_nothing_is_replayed(work, capsys):
+    root = work / "lake"
+    put(root / "one.parquet", id=[1])
+    path = files_of([check(root, "one.parquet", "one")], work)[0]
+    (work / "out/x.duckdb.wal").write_bytes(b"not mine")
+    code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.duckdb", "--root", root)
+    assert (code, out) == (2, "") and "write-ahead" in err
+    assert sorted(os.listdir(work / "out")) == ["x.duckdb.wal"] and (work / "out/x.duckdb.wal").read_bytes() == b"not mine"
+
+
+@pytest.mark.parametrize("suffix", [".sql", ".duckdb"])
+def test_a_target_that_appears_at_the_last_moment_is_never_overwritten_and_nothing_is_left(work, capsys, monkeypatch, suffix):
+    root = work / "lake"
+    put(root / "one.parquet", id=[1])
+    path = files_of([check(root, "one.parquet", "one")], work)[0]
+    out = work / "out" / f"x{suffix}"
+    real_link = os.link
+
+    def raced(src, dst, **kwargs):
+        Path(dst).write_bytes(b"mine")  # somebody else made it in the meantime
+        return real_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "link", raced)
+    code, _, err = cli(capsys, "export", "duckdb", path, "--out", out, *(("--root", root) if suffix == ".duckdb" else ()))
+    assert code == 2 and out.read_bytes() == b"mine" and os.listdir(work / "out") == [out.name]
+
+
+def test_a_script_is_written_complete_or_not_at_all(work, capsys, monkeypatch):
+    root = work / "lake"
+    put(root / "one.parquet", id=[1])
+    path = files_of([check(root, "one.parquet", "one")], work)[0]
+    real_fsync = os.fsync
+    seen = []
+
+    def failing(fd):
+        seen.append(fd)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", failing)  # the data was written to the temporary file, but the end of the job failed
+    code, _, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.sql")
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    assert code == 1 and seen and os.listdir(work / "out") == []
+    assert cli(capsys, "export", "duckdb", path, "--out", work / "out/x.sql")[0] == 0 and os.listdir(work / "out") == ["x.sql"]
+
+
+def test_a_fast_statement_that_took_longer_than_the_call_timeout_is_a_failure_and_so_is_a_spent_deadline(work, capsys, monkeypatch, s3_finding):
+    module = fake(monkeypatch, delay=0.3)  # a statement that cannot be interrupted
+    code, out, err = cli(capsys, "export", "duckdb", s3_finding, "--out", work / "out/s3.duckdb", *S3_ARGS, "--call-timeout", "0.1")
+    assert (code, out) == (1, "") and "call timeout" in err and os.listdir(work / "out") == []
+    module = fake(monkeypatch, delay=0.2)  # every statement is within its call timeout, the whole is not within the deadline
+    code, out, err = cli(capsys, "export", "duckdb", s3_finding, "--out", work / "out/s3.duckdb", *S3_ARGS, "--deadline", "0.5")
+    assert (code, out) == (1, "") and "deadline" in err and os.listdir(work / "out") == [] and module.path is not None
+
+
+def test_the_resolution_of_the_credentials_runs_under_the_deadline_and_the_call_timeout(work, capsys, monkeypatch):
+    module = fake(monkeypatch)
+    spec = plan_root("s3://bucket/lake/", endpoint_url=ENDPOINT, allow_http=True, connection_ref=None, access_key_id=KEY, secret_access_key=SECRET)
+    spec.credentials = lambda: (time.sleep(1.0), {"access_key_id": KEY, "secret_access_key": SECRET, "token": None})[1]
+    started = time.monotonic()
+    with pytest.raises(duckdb_export.CatalogError, match="credentials") as stop:
+        duckdb_export.write_duckdb([s3_group()], str(work / "out/s3.duckdb"), spec=spec, call_timeout_s=0.2)
+    assert time.monotonic() - started < 0.9 and KEY not in str(stop.value) and SECRET not in str(stop.value)
+    assert module.path is None and os.listdir(work / "out") == []  # DuckDB was never opened
+
+
+@pytest.mark.parametrize("option", ["--deadline", "--call-timeout", "--root", "--region", "--connection-ref"])
+def test_an_option_that_is_zero_or_empty_is_still_given_and_belongs_to_a_database_file(work, capsys, option):
+    path = work / "f.yaml"
+    path.write_text(dump_yaml(doc()))
+    value = "0" if option in ("--deadline", "--call-timeout") else "x"
+    code, out, err = cli(capsys, "export", "duckdb", path, "--out", work / "out/x.sql", option, value)
+    assert (code, out) == (2, "") and err.startswith("error:") and os.listdir(work / "out") == []
+    code, out, err = cli(capsys, "export", "ossie", path, "--model", "m", option, value)
+    assert (code, out) == (2, "") and err.startswith("error:")

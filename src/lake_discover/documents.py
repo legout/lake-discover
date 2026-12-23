@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import sys
 from pathlib import Path
 from typing import Any
@@ -111,12 +112,33 @@ def dump_json(doc: dict[str, Any]) -> str:
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
-def check_target(out: str, source: Path | None) -> None:
+def _is_below_by_identity(target: Path, source: Path) -> bool:
+    """Is the target the source or inside it, by what the file system says (a case-insensitive spelling, a bind or an alias)?
+    A source that cannot be read is not an error here: the lexical rule has already been applied."""
+    try:
+        wanted = os.stat(source)
+    except OSError:
+        return False
+    current = target.absolute().parent
+    while True:
+        try:
+            if os.path.samestat(os.stat(current), wanted):
+                return True
+        except OSError:
+            pass
+        if current.parent == current:
+            return False
+        current = current.parent
+
+
+def check_target(out: str, source: Path | None, *, compare: str = "name") -> None:
     """A file target must be new and, for a saved local root, outside it (checked before any work).
 
-    The source is used lexically and never probed: an offline export must not stat or resolve a
-    lake that may be unmounted. The target is denied when its lexical or its resolved path lies
-    inside the source, which also covers an alias directory pointing into the lake.
+    The source is used lexically and never probed by default: an offline export must not stat or resolve a lake that may
+    be unmounted. The target is denied when its lexical or its resolved path lies inside the source, which also covers an
+    alias directory pointing into the lake. ``compare="case"`` also compares the spellings ignoring letter case (still
+    without looking at the source: a case-insensitive file system names the same folder by both); ``compare="identity"``
+    asks the file system whether one of the target's folders is the source (for an export that reads the lake anyway).
     """
     if out == "-":
         return
@@ -125,7 +147,8 @@ def check_target(out: str, source: Path | None) -> None:
         raise ValueError("output file exists; existing files are never overwritten")
     if source is not None:
         inside = lambda path: path == source or source in path.parents  # noqa: E731
-        if inside(target.absolute()) or inside(target.resolve()):
+        folded = lambda path: compare == "case" and (str(path).casefold() + "/").startswith(str(source).casefold().rstrip("/") + "/")  # noqa: E731
+        if inside(target.absolute()) or inside(target.resolve()) or folded(target.absolute()) or folded(target.resolve()) or (compare == "identity" and _is_below_by_identity(target, source)):
             raise ValueError("output must be outside the local source root")
 
 
@@ -147,8 +170,11 @@ def check_catalog_target(out: str, catalog: Path) -> None:
         raise ValueError("output must not be the catalog or a file named like it (its write-ahead log or another sidecar)")
 
 
-def write_output(out: str, text: str, *, source: Path | None) -> None:
-    """Stdout gets one document; a file target is created new, fully serialized, never overwritten."""
+def write_output(out: str, text: str, *, source: Path | None, linked: bool = False) -> None:
+    """Stdout gets one document; a file target is created new, fully serialized, never overwritten.
+
+    With ``linked`` the document is written completely to a temporary file beside the target and only then linked into
+    place, which fails if the target exists by then: the target is never seen half written."""
     check_target(out, source)
     if out == "-":
         sys.stdout.write(text)
@@ -156,6 +182,21 @@ def write_output(out: str, text: str, *, source: Path | None) -> None:
         return
     target = Path(out)
     data = text.encode("utf-8")
+    if linked:
+        temporary = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                raise ValueError("output file exists; existing files are never overwritten") from None
+        finally:
+            temporary.unlink(missing_ok=True)
+        return
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     try:
         with os.fdopen(fd, "wb") as f:
