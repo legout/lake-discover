@@ -860,6 +860,8 @@ def test_a_root_written_in_another_unicode_normal_form_is_the_same_root(work, ca
     root = work / nfc
     put(root / "g/a.parquet", id=[1])
     put(root / "g/b.parquet", id=[2])
+    if not (work / nfd).exists():
+        pytest.skip("this file system keeps NFC and NFD names apart: they are two directories")
     path = files_of([check(root, "g/", "g", as_format="parquet-group")], work)[0]
     code, _, err = cli(capsys, "export", "duckdb", path, "--out", work / nfd / f"x{suffix}", *(("--root", root) if suffix == ".duckdb" else ()))
     assert code == 2 and "outside" in err and not (root / f"x{suffix}").exists()
