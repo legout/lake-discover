@@ -136,11 +136,14 @@ def check_catalog_target(out: str, catalog: Path) -> None:
     identity, so a link or an unusual spelling of it does not help."""
     if out == "-":
         return
-    parent = Path(os.path.abspath(out)).parent
-    name = os.path.basename(os.path.abspath(out)).casefold()
+    parent, name = os.path.dirname(out) or ".", os.path.basename(out).casefold()  # the spelling as given: the operating system resolves ``link/..``, a lexical reading would not
     if name != catalog.name.casefold() and not name.startswith(catalog.name.casefold() + "."):
         return
-    if parent.is_dir() and os.path.samefile(parent, catalog.parent):
+    try:
+        same = os.path.samefile(parent, catalog.parent)
+    except OSError:  # no such directory: nothing can be created there
+        return
+    if same:
         raise ValueError("output must not be the catalog or a file named like it (its write-ahead log or another sidecar)")
 
 

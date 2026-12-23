@@ -824,3 +824,71 @@ def test_the_catalog_and_its_sidecars_are_no_output_target(tmp_path, capsys):
         with pytest.raises(SystemExit) as exc:
             lake_discover.main([*argv, "--out", str(cat / f"{argv[0]}.out")])
         assert exc.value.code == 0 and (cat / f"{argv[0]}.out").exists()
+
+
+def case_insensitive(directory: Path) -> bool:
+    probe = directory / "case-probe"
+    probe.write_bytes(b"")
+    try:
+        return (directory / "CASE-PROBE").exists()
+    finally:
+        probe.unlink()
+
+
+def crashed_writer(lake: ducklake.Lake) -> None:
+    """A writer killed after it committed snapshot 4: that snapshot lives only in the write-ahead log ``NAME.wal``."""
+    script = 'import duckdb, sys\ncon = duckdb.connect(sys.argv[1])\ncon.execute("INSERT INTO ducklake_snapshot VALUES (4, now(), 1, 4, 3)")\nprint("ready", flush=True)\nimport time; time.sleep(60)\n'
+    writer = subprocess.Popen([sys.executable, "-c", script, str(lake.path)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert writer.stdout is not None and writer.stdout.readline().strip() == "ready"
+    finally:
+        writer.kill()
+        writer.wait()
+
+
+def test_a_write_ahead_log_is_taken_by_its_actual_path_not_its_spelling(tmp_path):
+    lake, ids = two_schemas(tmp_path)
+    root, b = lake.root, lake.file_name(ids["b"])
+    crashed_writer(lake)
+    wal = root / f"{CATALOG}.wal"
+    assert wal.exists()
+    if case_insensitive(root):
+        wal.rename(root / f"{CATALOG}.WAL")  # the directory now lists NAME.WAL; DuckDB, asked for NAME.wal, replays this very file
+        assert (root / f"{CATALOG}.wal").exists()
+        size = lake.path.stat().st_size + (root / f"{CATALOG}.wal").stat().st_size
+        verified(table(root), [f"{DATA}main/orders/{b}"], binding("main", ids["main"], f"{DATA}main/orders/", 4))  # snapshot 4 comes from the log, not the older one
+        incomplete(table(root, max_metadata_bytes=size - 1), f"metadata budget {size - 1} exhausted before the catalog was read: {size} bytes")  # and the log is charged
+    else:
+        wal.rename(root / f"{CATALOG}.WAL")  # a different file here: not the log of this catalog, neither copied nor charged
+        assert not (root / f"{CATALOG}.wal").exists()
+        verified(table(root), [f"{DATA}main/orders/{b}"], binding("main", ids["main"], f"{DATA}main/orders/", 3))
+        found = table(root, max_metadata_bytes=lake.path.stat().st_size)
+        assert found["status"] == "verified"
+
+
+def test_a_linked_parent_does_not_hide_the_catalog_directory_from_the_output_check(tmp_path, capsys):
+    cat, data = tmp_path / "cat", tmp_path / "data"
+    data.mkdir()
+    lake = ducklake.Lake(cat, data_path=str(data.resolve()) + "/")
+    orders = lake.table(0, "orders")
+    lake.commit("inserted_into_table:1")
+    orders.insert([10])
+    lake.close()
+    (cat / "sub").mkdir()
+    (tmp_path / "link").symlink_to(cat / "sub")  # link/.. is cat for the operating system, tmp_path for a lexical reading
+    before = lake.sidecars()
+    argvs = (
+        ["inspect", str(data), "--as", "ducklake", "--catalog", str(lake.path), "--schema", "main", "--table", "orders", "--name", "orders"],
+        ["find", str(data), "--format", "ducklake", "--catalog", str(lake.path), "--output", "json"],
+    )
+    for name in (f"{CATALOG}.wal", f"{CATALOG}.tmp"):
+        for argv in argvs:
+            with pytest.raises(SystemExit) as exc:
+                lake_discover.main([*argv, "--out", f"{tmp_path}/link/../{name}"])
+            assert exc.value.code == 2 and "catalog" in capsys.readouterr().err, (name, argv[0])
+        assert not (cat / name).exists()
+    assert lake.sidecars() == before
+    for argv in argvs:  # the same spelling for an ordinary name still works, in the directory it really names
+        with pytest.raises(SystemExit) as exc:
+            lake_discover.main([*argv, "--out", f"{tmp_path}/link/../{argv[0]}.out"])
+        assert exc.value.code == 0 and (cat / f"{argv[0]}.out").exists()

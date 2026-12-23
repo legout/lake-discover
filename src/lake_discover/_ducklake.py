@@ -534,15 +534,25 @@ async def _observe(catalog: Path) -> dict[str, tuple[int, int] | None]:
     Nothing is followed: the catalog and its write-ahead log must be regular files, any other sidecar a regular
     file or a directory, and a symbolic link or special file anywhere is refused before a byte is charged."""
     entries: dict[str, tuple[int, int] | None] = {}
+    wal = catalog.parent / (catalog.name + ".wal")  # the path DuckDB itself asks for
+    try:
+        wal_id = (lambda info: (info.st_dev, info.st_ino))(os.stat(wal, follow_symlinks=False))
+    except FileNotFoundError:
+        wal_id = None
     with os.scandir(catalog.parent) as children:
         for child in children:
             if child.name == catalog.name or child.name.startswith(catalog.name + "."):
                 info = child.stat(follow_symlinks=False)
                 regular, directory = stat.S_ISREG(info.st_mode), stat.S_ISDIR(info.st_mode)
-                what = "the catalog" if child.name == catalog.name else "the write-ahead log" if child.name == catalog.name + ".wal" else "a sidecar of the catalog"
+                # a case-insensitive file system lists NAME.WAL for the file that NAME.wal names: what the path of the log
+                # resolves to, without following a link, is the log, whatever the listing spells; on a case-sensitive one
+                # NAME.WAL is another file
+                is_wal = child.name == catalog.name + ".wal" or (wal_id is not None and child.name.casefold() == wal.name.casefold() and (info.st_dev, info.st_ino) == wal_id)
+                key = wal.name if is_wal else child.name
+                what = "the catalog" if child.name == catalog.name else "the write-ahead log" if is_wal else "a sidecar of the catalog"
                 if stat.S_ISLNK(info.st_mode) or not (regular or directory) or (what != "a sidecar of the catalog" and not regular):
                     raise NotRegular(what)
-                entries[child.name] = None if directory else (info.st_size, info.st_mtime_ns)
+                entries[key] = None if directory else (info.st_size, info.st_mtime_ns)
     if catalog.name not in entries:
         raise FileNotFoundError(catalog.name)
     return entries
