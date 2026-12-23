@@ -11,6 +11,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import yaml
 
 import lake_discover
 from lake_discover import export_ossie, inspect, scan
@@ -142,6 +143,60 @@ def test_an_unknown_column_does_not_hide_a_name_the_export_may_not_print(tmp_pat
     found = group(tmp_path, asyncio.run(scan(str(tmp_path))))
     with pytest.raises(ValueError, match="order number"):
         export_ossie([found], model="m")
+
+
+# --- E1 to E3: an all-null column without an Ossie mapping is empty, not unmappable ----------------------------------
+
+BYTES_NULL = pa.array([None, None], pa.binary())  # BYTE_ARRAY without annotation: no Ossie datatype, and not one value
+BYTES = pa.array([b"a", None], pa.binary())
+
+
+@pytest.mark.parametrize("columns", [(BYTES_NULL, STRINGS), (STRINGS, BYTES_NULL)])
+def test_an_all_null_unannotated_byte_array_beside_a_string_is_empty_and_verified_as_string(tmp_path, columns):
+    root, inv = lake(tmp_path, *columns)  # E1, E2
+    found = group(root, inv)
+    assert found["status"] == "verified" and found["conflicts"] == []
+    assert column(found) == {
+        "name": "E", "physical": "BYTE_ARRAY", "logical": "STRING", "nullable": True, "datatype": "String",
+        "missing_in": 0, "empty_in": 1, "unknown": False,
+    }
+    validate_finding(found)
+    assert [f["datatype"] for f in export_ossie([found], model="m")["datasets"][0]["fields"]] == ["Integer", "String"]
+
+
+@pytest.mark.parametrize("columns", [(BYTES_NULL, NULLS), (NULLS, BYTES_NULL), (BYTES_NULL, BYTES_NULL)])
+def test_an_all_null_unannotated_byte_array_beside_empty_columns_is_unknown(tmp_path, columns):
+    root, inv = lake(tmp_path, *columns)  # E3
+    found = group(root, inv)
+    assert found["status"] == "verified" and found["conflicts"] == []
+    assert column(found) == {
+        "name": "E", "physical": None, "logical": None, "nullable": True, "datatype": None,
+        "missing_in": 0, "empty_in": 2, "unknown": True,
+    }
+    validate_finding(found)
+    with pytest.raises(ValueError, match=r"'E'"):
+        export_ossie([found], model="m")
+    assert [f["name"] for f in export_ossie([found], model="m", unknown="skip")["datasets"][0]["fields"]] == ["id"]
+
+
+@pytest.mark.parametrize("columns", [(BYTES, STRINGS), (STRINGS, BYTES), (BYTES, BYTES)])
+def test_an_unannotated_byte_array_with_values_still_blocks(tmp_path, columns):
+    root, inv = lake(tmp_path, *columns)
+    found = group(root, inv)
+    assert found["status"] == "blocked" and "no Ossie datatype" in found["reason"] and "'E'" in found["reason"]
+    assert found["files"] == [] and found["fields"] == []
+
+
+def test_an_unannotated_byte_array_without_statistics_still_blocks(tmp_path):
+    root, inv = lake(tmp_path, BYTES_NULL, STRINGS, statistics=False)  # the footer cannot show that it is empty
+    found = group(root, inv)
+    assert found["status"] == "blocked" and "no Ossie datatype" in found["reason"]
+
+
+def test_a_single_file_with_an_all_null_unannotated_byte_array_still_blocks(tmp_path):
+    put(tmp_path / "one.parquet", BYTES_NULL)  # only a Parquet group reads emptiness
+    found = asyncio.run(inspect(str(tmp_path), asyncio.run(scan(str(tmp_path))), path="one.parquet", name="one"))
+    assert found["status"] == "blocked" and "no Ossie datatype" in found["reason"]
 
 
 # --- acceptance 4 (E4): a missing statistic where types collide is incomplete ------------------------------------------
@@ -346,3 +401,31 @@ def test_unknown_skip_refuses_a_dataset_without_any_typed_column_and_a_bad_value
         export_ossie([only], model="m", unknown="skip")
     with pytest.raises(ValueError, match="unknown must be"):
         export_ossie([found], model="m", unknown="string")
+
+
+def export_command(tmp_path, out, *extra):
+    with pytest.raises(SystemExit) as code:
+        lake_discover.main(["export", "ossie", str(tmp_path / "finding.json"), "--model", "m", "--out", str(out), *extra])
+    return code.value.code
+
+
+def test_the_export_command_takes_unknown_skip_and_defaults_to_error(tmp_path, capsys, tmp_path_factory):
+    root, inv = lake(tmp_path, NULLS, NULLS)
+    (tmp_path / "finding.json").write_text(json.dumps(group(root, inv)))
+    out = tmp_path_factory.mktemp("out")
+    assert export_command(tmp_path, out / "default.yaml") == 2 and "'E'" in capsys.readouterr().err  # the default is error
+    assert export_command(tmp_path, out / "error.yaml", "--unknown", "error") == 2
+    assert not (out / "default.yaml").exists() and not (out / "error.yaml").exists()
+    capsys.readouterr()
+    assert export_command(tmp_path, out / "skip.yaml", "--unknown", "skip") == 0
+    model = yaml.safe_load((out / "skip.yaml").read_text())
+    assert model == export_ossie([group(root, inv)], model="m", unknown="skip")  # the same document as Python
+    assert [f["name"] for f in model["datasets"][0]["fields"]] == ["id"] and "E" in model["datasets"][0]["description"]
+
+
+def test_the_export_command_refuses_another_unknown_value_with_exit_2(tmp_path, capsys, tmp_path_factory):
+    root, inv = lake(tmp_path, NULLS, NULLS)
+    (tmp_path / "finding.json").write_text(json.dumps(group(root, inv)))
+    out = tmp_path_factory.mktemp("out") / "m.yaml"
+    assert export_command(tmp_path, out, "--unknown", "string") == 2 and not out.exists()
+    assert "--unknown" in capsys.readouterr().err

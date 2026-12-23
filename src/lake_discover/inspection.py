@@ -180,9 +180,11 @@ def _empty(meta: Any, column: int) -> bool | None:
     return empty
 
 
-def _decoder() -> Callable[[bytes, list[str]], list[dict[str, Any]]]:
+def _decoder() -> Callable[..., list[dict[str, Any]]]:
     """The optional footer decoder: PyArrow on an isolated in-memory buffer, never on a store or path.
-    Each field also carries ``empty`` (E1): True, False, or None when the footer has no statistic."""
+    Each field also carries ``empty`` (E1): True, False, or None when the footer has no statistic. With ``empties``
+    (a Parquet group) a column that is empty and has no Ossie mapping is returned with ``datatype`` None, since
+    its type says nothing (E3); a column with values or no statistic and no mapping blocks as everywhere."""
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -192,7 +194,7 @@ def _decoder() -> Callable[[bytes, list[str]], list[dict[str, Any]]]:
             '(or pip install "lake-discover[parquet]")'
         ) from None
 
-    def read(buffer: bytes, partition_keys: list[str]) -> list[dict[str, Any]]:
+    def read(buffer: bytes, partition_keys: list[str], empties: bool = False) -> list[dict[str, Any]]:
         try:
             meta = pq.ParquetFile(pa.BufferReader(buffer)).metadata
             schema = meta.schema
@@ -217,10 +219,10 @@ def _decoder() -> Callable[[bytes, list[str]], list[dict[str, Any]]]:
             seen.add(c.name.lower())
             physical = c.physical_type + (f"({c.length})" if c.physical_type == "FIXED_LEN_BYTE_ARRAY" else "")
             logical = _logical(c.logical_type)
-            datatype = map_datatype(physical, logical)
-            if datatype is None:
+            datatype, empty = map_datatype(physical, logical), _empty(meta, i)
+            if datatype is None and not (empties and empty is True):  # E1: where emptiness is read, a column without a single value needs no mapping
                 raise _Halt("blocked", f"schema conflict: column {plain} has type {physical} {logical or 'without annotation'}, which has no Ossie datatype")
-            fields.append({"name": c.name, "physical": physical, "logical": logical, "nullable": c.max_definition_level > 0, "datatype": datatype, "empty": _empty(meta, i)})
+            fields.append({"name": c.name, "physical": physical, "logical": logical, "nullable": c.max_definition_level > 0, "datatype": datatype, "empty": empty})
         return fields
 
     return read
@@ -380,7 +382,7 @@ def identity(obj: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
     return (obj.get("size"), obj.get("e_tag"), mtime.replace(microsecond=0) if isinstance(mtime, dt.datetime) else mtime, obj.get("version"))
 
 
-async def _schema(store: Any, path: str, listed: dict[str, Any], keys: list[str], budget: Budget, max_footer_bytes: int, decoder: Callable[..., list[dict[str, Any]]]) -> list[dict[str, Any]]:
+async def _schema(store: Any, path: str, listed: dict[str, Any], keys: list[str], budget: Budget, max_footer_bytes: int, decoder: Callable[..., list[dict[str, Any]]], empties: bool = False) -> list[dict[str, Any]]:
     """I3: three ranges per file; every response must show the listed identity, the requested range and length."""
     shown_path = shown(path)
 
@@ -411,7 +413,7 @@ async def _schema(store: Any, path: str, listed: dict[str, Any], keys: list[str]
     if length > max_footer_bytes:
         raise _Halt("incomplete", f"footer of {shown_path} is {length} bytes, above max_footer_bytes {max_footer_bytes}")
     footer = await rng(size - 8 - length, size - 8)
-    return decoder(footer + trailer, keys)
+    return decoder(footer + trailer, keys, empties)
 
 
 async def _log(store: Any, path: str, budget: Budget, limits: dict[str, Any], local: Path | None, decoder: Callable[[bytes], dict[str, list[dict[str, Any]]]]) -> tuple[list[str], list[str], list[dict[str, Any]], dict[str, Any]]:
@@ -765,7 +767,7 @@ class _Union:
     def _sources(self, name: str) -> list[tuple[str, str | None]]:
         """W2: the number and boolean types of a column that a string widened, sorted; empty when nothing was widened."""
         typed = _distinct([t for t, states in self.kinds[name].items() if False in states])
-        return sorted(t for t in typed if map_datatype(*t) != "String") if len(typed) > 1 else []
+        return sorted((t for t in typed if map_datatype(*t) != "String"), key=lambda t: (t[0], t[1] or "")) if len(typed) > 1 else []  # an annotation may be None
 
     def fields(self) -> list[dict[str, Any]]:
         """The union: the order of the first footer, then of first appearance. A missing or an empty column is
@@ -884,7 +886,7 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
                     raise _Halt("blocked", f"layout conflict at {shown(rel) or '.'}: the selection is now {kind}, not a hive layout")
                 files, keys = await _enumerate(store, rel, len(segments), objs, dirs, budget, concurrency, max_depth, local, pydala=as_format == "pydala")
         for done, (file, obj) in enumerate(files, start=1):
-            own = await _schema(store, file, obj, keys, budget, limits["max_footer_bytes"], cast(Callable[..., Any], decoder))
+            own = await _schema(store, file, obj, keys, budget, limits["max_footer_bytes"], cast(Callable[..., Any], decoder), as_format == "parquet-group")
             if as_format != "parquet-group":  # only a group reads emptiness: any other kind compares its schemas exactly
                 own = [{k: v for k, v in f.items() if k != "empty"} for f in own]
             emit("checked", done=done, total=len(files), calls=budget.calls)
@@ -979,6 +981,10 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     _check_fields(fields, keys, kind, len(files))
     if {"widened" in f for f in fields} != {"widened" in doc} or {f["name"] for f in fields if f.get("widened")} != {w["column"] for w in widened}:
         raise ValueError("widened: the finding lists exactly the columns that carry the flag, and every field carries it when the finding does")  # W5
+    for w in widened:  # W2: every source type and the string type is typed in a file of its own, and a file that lacks the column or holds no value of it has none
+        f = next(f for f in fields if f["name"] == w["column"])
+        if len(w["from"]) + 1 > len(files) - f.get("missing_in", 0) - f.get("empty_in", 0):
+            raise ValueError("a widened column has fewer files with values than source types and the string: the widening is not backed by the files")
     if kind == "parquet-group" and all(f.get("missing_in", 0) > 0 for f in fields):
         raise ValueError("a Parquet group needs a column that every file read has: without one the check would have ended as blocked")  # G4
     if version == 2:
@@ -1093,10 +1099,14 @@ def _check_widened(widened: Any, status: str) -> list[dict[str, Any]]:
         column, sources = expect(w, "column", str), string_list(w["from"], "from")
         if expect(w, "to", str) != "STRING" or column in seen or not sources or len(set(sources)) != len(sources):
             raise ValueError("a widened entry names its column once, at least one source type once each, and the target STRING")
+        parsed = []
         for source in sources:  # a type name as the finding writes it: the physical type, then the annotation when there is one
             physical, _, logical = source.partition(" ")
             if map_datatype(physical, logical or None) not in ("Boolean", "Integer", "Float"):
                 raise ValueError("only numbers and booleans widen to STRING")
+            parsed.append(_canonical((physical, logical or None)))
+        if len(set(parsed)) != len(parsed):
+            raise ValueError("a widened entry names each source type once: the two notations of a signed full-width integer are one type")  # I1
         seen.add(column)
     return widened
 

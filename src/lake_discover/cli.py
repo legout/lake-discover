@@ -166,6 +166,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("kind", choices=("ossie",), help="target format")
     p.add_argument("findings", nargs="+", help="local inspection v1 documents (YAML or JSON)")
     p.add_argument("--model", required=True, help="name of the semantic model")
+    p.add_argument("--unknown", choices=("error", "skip"), default="error", help="a column that is empty in every file read has no type: error (default) refuses the export and names it, skip leaves the column out and names it in the dataset description")
     _output_arguments(p, formats=("yaml",))
     return parser
 
@@ -294,7 +295,7 @@ def _find(args: argparse.Namespace) -> int:
 def _export(args: argparse.Namespace) -> int:
     documents.check_target(args.out, None)
     findings = [documents.load_document(path) for path in args.findings]
-    model = export_ossie(findings, model=args.model)
+    model = export_ossie(findings, model=args.model, unknown=args.unknown)
     for finding in findings:  # offline: every local root a finding names is a source the target must stay outside of
         if finding["connection"]["store"] == "file":
             documents.check_target(args.out, Path(finding["root"]))  # canonical: validate_finding ran inside export_ossie

@@ -7,13 +7,13 @@ lake-discover --version
 lake-discover scan ROOT [OPTIONS]
 lake-discover find ROOT [OPTIONS]
 lake-discover inspect ROOT [INVENTORY] --name NAME [--path PATH | --as ducklake --catalog FILE --schema NAME --table NAME] [OPTIONS]
-lake-discover export ossie FINDING [FINDING ...] --model NAME [--out FILE]
+lake-discover export ossie FINDING [FINDING ...] --model NAME [--unknown error|skip] [--out FILE]
 ```
 
 - **scan** lists one root and produces an inventory without reading object contents.
 - **find** lists one root once and filters its candidates by name and dataset format; with `--format ducklake --catalog FILE` it reads a local DuckLake catalog instead and lists the root never. It needs no extra, except the `ducklake` extra for a DuckLake search.
 - **inspect** rechecks one selected Parquet file or Hive hint, then reads footer metadata. It requires the `parquet` extra, except for Iceberg (no extra) and DuckLake (`ducklake` extra).
-- **export ossie** validates one or more verified findings and produces a model offline. It needs no extra.
+- **export ossie** validates one or more verified findings and produces a model offline. It needs no extra. A column that is empty in every file read has no type (`unknown: true`): by default (`--unknown error`) the export refuses and names it with exit code 2; `--unknown skip` leaves the column out and names it in the dataset description (`Left out, empty in every file read (type undetermined): …`), the rest of the model is unchanged. A dataset without any typed column is refused either way.
 
 The inventory and findings are local YAML or JSON files. See [documents and statuses](documents.md). Options are not abbreviated: `--secret=VALUE` would otherwise be reported by the parser with its value in the message.
 

@@ -7,6 +7,7 @@ acceptance cases (W1 to W5), worked out by hand, not from the implementation's o
 import asyncio
 import copy
 import datetime as dt
+import itertools
 import json
 import os
 from decimal import Decimal
@@ -207,6 +208,21 @@ def test_boolean_against_string_is_widened_and_an_equal_type_beside_it_is_not(la
     assert by_name["E"]["expression"] == {"sql": 'CAST("E" AS VARCHAR)'} and by_name["F"]["expression"] == {"sql": '"F"'}
 
 
+# --- two integer notations of different width beside a string, in any file order (W2, W3, I1) -------------------------
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(["plain32", "small16", "string"])))
+def test_an_integer_with_and_without_a_narrow_annotation_beside_a_string_is_widened_in_any_file_order(lake, order):
+    columns = {"plain32": pa.array([1, 2], pa.int32()), "small16": pa.array([1, 2], pa.int16()), "string": STRINGS}
+    found = group(lake, files(lake, *(columns[k] for k in order)), widen="string")
+    # W2: one string and otherwise only numbers (an annotated integer too): widened; I1: INTEGER(16,true) is no INT32 plain
+    assert found["status"] == "verified" and found["conflicts"] == []
+    assert found["widened"] == [{"column": "E", "from": ["INT32", "INT32 INTEGER(16,true)"], "to": "STRING"}]
+    assert (column(found)["datatype"], column(found)["widened"]) == ("String", True)
+    validate_finding(found)
+    assert export_ossie([found], model="m")["datasets"][0]["fields"][1]["expression"] == {"sql": 'CAST("E" AS VARCHAR)'}
+
+
 # --- acceptance 6: empty against typed keeps the rule of spec 0006 ---------------------------------------------------
 
 
@@ -287,6 +303,31 @@ def test_forged_widening_is_refused(lake):
         with pytest.raises(ValueError):
             validate_finding(mutated(found, change))
             pytest.fail(label)
+
+
+def test_a_widening_needs_a_distinct_file_for_every_source_and_for_the_string(lake):
+    # W2: every source type and the string type is typed in a file of its own, so len(from) + 1 files that have values;
+    # I1: the two notations of one integer are one source
+    two = widened_finding(lake)  # DOUBLE, STRING
+    forged = mutated(two, lambda d: column(d).update(empty_in=1))  # one of the two files is empty: only the string can be left
+    with pytest.raises(ValueError):
+        validate_finding(forged)
+    with pytest.raises(ValueError):
+        export_ossie([forged], model="m")
+    three = group(lake, files(lake, DOUBLES, pa.array([1, 2], pa.int64()), STRINGS), widen="string")
+    assert three["widened"][0]["from"] == ["DOUBLE", "INT64"]
+    validate_finding(three)
+    for spelled in (["INT32", "INT32 INTEGER(32,true)"], ["INT64", "INT64 INTEGER(64,true)"]):
+        forged = mutated(three, lambda d: d["widened"][0].update({"from": spelled}))
+        with pytest.raises(ValueError):
+            validate_finding(forged)
+        with pytest.raises(ValueError):
+            export_ossie([forged], model="m")
+    for missing in (1, 2):  # a file that lacks the column holds no type of it
+        forged = mutated(three, lambda d: column(d).update(missing_in=missing))
+        with pytest.raises(ValueError):
+            validate_finding(forged)
+    validate_finding(mutated(three, lambda d: d["widened"][0].update({"from": ["INT32", "INT32 INTEGER(16,true)"]})))  # distinct, and three files
 
 
 def test_widened_keys_are_refused_outside_a_parquet_group_and_a_reason_needs_a_widening(lake):
