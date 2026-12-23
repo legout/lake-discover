@@ -49,6 +49,11 @@ def export_ossie(findings: list[dict[str, Any]], *, model: str) -> dict[str, Any
                 raise ValueError(f"two fields of dataset {finding['name']!r} derive the same Ossie name; nothing is exported")
             identifiers.add(identifier.lower())
             quoted = '"' + f["name"].replace('"', '""') + '"'  # the identifier, nothing else
-            fields.append({"name": identifier, "expression": {"sql": quoted}, "datatype": f["datatype"]})
+            field: dict[str, Any] = {"name": identifier, "expression": {"sql": quoted}, "datatype": f["datatype"]}
+            if f.get("widened"):  # W4: the cast is the bridge for a reader of the mixed files, and the description says so
+                sources = next(w["from"] for w in finding["widened"] if w["column"] == f["name"])
+                field["expression"] = {"sql": f"CAST({quoted} AS VARCHAR)"}
+                field["description"] = f"Widened to STRING: the files hold {', '.join(sources)} and STRING in this column; the values are cast to text."
+            fields.append(field)
         datasets.append({"name": finding["name"], "source": finding["name"], "fields": fields})
     return {"version": OSSIE_VERSION, "name": model, "datasets": datasets}

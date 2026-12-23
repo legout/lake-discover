@@ -663,14 +663,33 @@ def _name(rel: str) -> str:
     return rel.rpartition("/")[2]
 
 
+def _may_widen(types: set[tuple[str, str | None]]) -> bool:
+    """W2: only numbers, booleans and at most one string type (an integer annotation counts as a number)."""
+    kinds = [map_datatype(*t) for t in types]
+    return kinds.count("String") <= 1 and all(k in ("Boolean", "Integer", "Float", "String") for k in kinds)
+
+
+def _widens(types: set[tuple[str, str | None]]) -> bool:
+    """W2: exactly one string type and otherwise only numbers or booleans: the column becomes a string."""
+    return _may_widen(types) and any(map_datatype(*t) == "String" for t in types)
+
+
+def _conflict(name: str, a: tuple[tuple[str, str | None], str], b: tuple[tuple[str, str | None], str]) -> _Halt:
+    """The ``blocked`` halt of two typed types ``(type, first file)`` of one column."""
+    (t, first), (own, file) = a, b
+    return _Halt("blocked", f"schema conflict: column {withheld(name)} is {_type(*t)} in {shown(first)} and {_type(*own)} in {shown(file)}", [{"column": shown_name(name), "a": {"type": _type_name(*t), "file": shown(first)}, "b": {"type": _type_name(*own), "file": shown(file)}}])
+
+
 class _Union:
-    """G4 and E1 to E4: the columns of the footers read so far, compatible or not. The first hindering observation halts.
+    """G4, E1 to E4 and W2: the columns of the footers read so far, compatible or not. The first hindering observation halts.
 
     A column in a file is typed (``empty`` False), empty (True: every value null, so its Parquet type says
     nothing) or unproven (None: the footer has no statistic). Two different types collide: both typed is a
-    conflict (blocked); one unproven is a missing statistic (incomplete); an empty one yields to the other."""
+    conflict (blocked) unless ``widen`` and the typed types of the column are one string and numbers or booleans
+    (W2: the column becomes a string; numbers and booleans alone wait for a string until ``settle``); one unproven is a missing statistic (incomplete); an empty one yields to the other."""
 
-    def __init__(self) -> None:
+    def __init__(self, widen: bool = False) -> None:
+        self.widen = widen
         self.kinds: dict[str, dict[tuple[str, str | None], dict[bool | None, str]]] = {}  # column -> type -> state -> first file
         self.typed: dict[str, dict[str, Any]] = {}  # column -> its field in the first file where it is not empty
         self.order: list[str] = []
@@ -684,11 +703,11 @@ class _Union:
     def _collide(self, name: str, file: str, field: dict[str, Any]) -> None:
         own, state = (field["physical"], field["logical"]), field["empty"]
         others = [(t, states) for t, states in self.kinds[name].items() if t != own]
-        if state is False:
-            for t, states in others:
-                if False in states:
-                    a, b = {"type": _type_name(*t), "file": shown(states[False])}, {"type": _type_name(*own), "file": shown(file)}
-                    raise _Halt("blocked", f"schema conflict: column {withheld(name)} is {_type(*t)} in {shown(states[False])} and {_type(*own)} in {shown(file)}", [{"column": shown_name(name), "a": a, "b": b}])
+        typed = [(t, states) for t, states in others if False in states]
+        if state is False and not (self.widen and _may_widen({t for t, _ in typed} | {own})):
+            for t, states in typed:
+                if not (self.widen and _may_widen({t, own})):  # with widen, a pair that cannot widen names the conflict
+                    raise _conflict(name, (t, states[False]), (own, file))
         for t, states in others:
             if state is None or None in states:
                 lacking = file if state is None else states[None]
@@ -716,20 +735,40 @@ class _Union:
             self.nullable.setdefault(name, set()).add(f["nullable"])
         self.read += 1
 
+    def settle(self) -> None:
+        """W2, after the last file: numbers and booleans of one column that no string joined are a type conflict after all."""
+        for name in self.order:
+            typed = [(t, states[False]) for t, states in self.kinds[name].items() if False in states]
+            if len(typed) > 1 and not _widens({t for t, _ in typed}):
+                raise _conflict(name, typed[0], typed[1])
+
+    def _sources(self, name: str) -> list[tuple[str, str | None]]:
+        """W2: the number and boolean types of a column that a string widened, sorted; empty when nothing was widened."""
+        typed = [t for t, states in self.kinds[name].items() if False in states]
+        return sorted(t for t in typed if map_datatype(*t) != "String") if len(typed) > 1 else []
+
     def fields(self) -> list[dict[str, Any]]:
         """The union: the order of the first footer, then of first appearance. A missing or an empty column is
-        nullable; a column empty wherever it is present has no type (E3)."""
+        nullable; a column empty wherever it is present has no type (E3). A widened column is a string (W3);
+        with ``widen`` every field says whether it is."""
         out = []
         for name in self.order:
             missing, empty = self.read - self.present[name], self.empty[name]
             nullable = bool(missing or empty or len(self.nullable[name]) > 1)
             f = self.typed.get(name)
+            widened = bool(self._sources(name))
             if f is None:
                 typed: dict[str, Any] = {"name": name, "physical": None, "logical": None, "nullable": True, "datatype": None}
+            elif widened:
+                typed = {"name": name, "physical": "BYTE_ARRAY", "logical": "STRING", "nullable": nullable or f["nullable"], "datatype": "String"}
             else:
                 typed = {k: f[k] for k in FIELD_KEYS} | {"nullable": nullable or f["nullable"]}
-            out.append(typed | {"missing_in": missing, "empty_in": empty, "unknown": f is None})
+            out.append(typed | {"missing_in": missing, "empty_in": empty, "unknown": f is None} | ({"widened": widened} if self.widen else {}))
         return out
+
+    def widenings(self) -> list[dict[str, Any]]:
+        """W3: ``[{column, from: [type names], to: "STRING"}]``, in the order of the columns."""
+        return [{"column": n, "from": [_type_name(*t) for t in sources], "to": "STRING"} for n in self.order if (sources := self._sources(n))]
 
 
 def _type(physical: str, logical: str | None) -> str:
@@ -751,12 +790,13 @@ def _sample_indices(total: int, wanted: int) -> list[int]:
     return [i * (total - 1) // (wanted - 1) for i in range(wanted)]
 
 
-async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name: str, limits: dict[str, Any], decoder: Callable[..., Any] | None, as_format: str | None = None, metadata_path: str | None = None, catalog: Path | None = None, schema: str | None = None, table: str | None = None, pattern: str | None = None, sample: int | None = None) -> dict[str, Any]:
+async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name: str, limits: dict[str, Any], decoder: Callable[..., Any] | None, as_format: str | None = None, metadata_path: str | None = None, catalog: Path | None = None, schema: str | None = None, table: str | None = None, pattern: str | None = None, sample: int | None = None, widen: str | None = None) -> dict[str, Any]:
     """One selection: Parquet files, a Hive dataset or an explicit group through their footer ranges, a Delta
     table through its log alone (``decoder`` is then the checkpoint decoder instead of the footer decoder), an
     Iceberg table through the metadata file ``metadata_path`` confirms, or a DuckLake table through the local
     catalog ``catalog`` names (no store is opened then; the data path is the catalog's, not a candidate's).
-    A ``parquet-group`` takes the files whose name matches ``pattern`` and reads all of them or the ``sample``."""
+    A ``parquet-group`` takes the files whose name matches ``pattern`` and reads all of them or the ``sample``,
+    and with ``widen`` turns a column of one string and numbers or booleans into a string (W2)."""
     budget = Budget(limits["max_calls"], limits["deadline_s"], limits["call_timeout_s"])
     path: str = candidate["path"] if isinstance(candidate["path"], str) else "."
     finding: dict[str, Any] = {
@@ -772,7 +812,7 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
     keys: list[str] = []
     fields: list[dict[str, Any]] | None = None
     binding: dict[str, Any] | None = None
-    union = _Union()
+    union = _Union(widen is not None)
     selected = 0  # a parquet-group: the files of the selection; ``files`` are those read
     try:
         if as_format == "ducklake":
@@ -835,17 +875,25 @@ async def _inspect_store(store: Any, spec: Any, candidate: dict[str, Any], name:
             elif own != fields:
                 raise _Halt("blocked", f"schema conflict: {shown(file)} does not match the first file's columns")
         if as_format == "parquet-group":
+            union.settle()
             fields = union.fields()
     except _Halt as h:
         finding.update(status=h.status, reason=h.reason, partition_keys=[], files=[], fields=[])
         if as_format == "parquet-group":
             finding.update(sample=None, conflicts=h.conflicts)
+            if widen:
+                finding["widened"] = []
     else:
         finding.update(status="verified", reason=None, partition_keys=keys, files=paths if as_format in TABLES else [f for f, _ in files], fields=fields)
         if as_format == "parquet-group":
             finding.update(sample=None, conflicts=[])
+            widened = union.widenings()
+            if widen:
+                finding["widened"] = widened
+            if widened:  # W3: a widened finding stays verified and says so
+                finding["reason"] = "widened to STRING: " + "; ".join(f"column {withheld(w['column'])} from {', '.join(w['from'])}" for w in widened)
             if len(files) < selected:  # G5: the files read describe themselves and bind nothing
-                finding.update(status="sampled", reason=f"sample: {len(files)} of {selected} files read", sample={"read": len(files), "of": selected})
+                finding.update(status="sampled", reason="; ".join([f"sample: {len(files)} of {selected} files read", *([finding["reason"]] if widened else [])]), sample={"read": len(files), "of": selected})
         if binding is not None:
             finding["binding"] = binding
     if as_format and finding["status"] == "verified" and binding is None:
@@ -862,7 +910,7 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     if type(doc.get("version")) is not int:
         raise ValueError("finding needs an integer version")
     version = doc["version"]
-    exact_keys(doc, FINDING_KEYS + (("binding",) if version == 2 else ()), ("sample", "conflicts") if version == 2 else (), "finding")
+    exact_keys(doc, FINDING_KEYS + (("binding",) if version == 2 else ()), ("sample", "conflicts", "widened") if version == 2 else (), "finding")
     if version not in (1, 2) or expect(doc, "type", str) != "inspection":
         raise ValueError("unsupported finding version or type")
     expect(doc, "generated", str)
@@ -874,8 +922,8 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("finding needs a supported kind and a valid dataset name")
     if not safe_path(path, directory=kind != "file") or (kind == "file" and not path.lower().endswith(".parquet")):
         raise ValueError("finding path does not fit its kind")
-    if ("sample" in doc or "conflicts" in doc) and kind != "parquet-group":
-        raise ValueError("only a finding of a Parquet group carries sample and conflicts")
+    if ("sample" in doc or "conflicts" in doc or "widened" in doc) and kind != "parquet-group":
+        raise ValueError("only a finding of a Parquet group carries sample, conflicts and widened")
     status = expect(doc, "status", str)
     if status == "sampled":
         raise ValueError("a sampled finding describes only the files read and binds nothing: it is not valid offline and not exportable")
@@ -884,9 +932,10 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     if doc.get("sample") is not None:
         raise ValueError("only a sampled finding carries a sample")
     _check_conflicts(doc.get("conflicts", []), status)
+    widened = _check_widened(doc.get("widened", []), status)
     reason = expect(doc, "reason", str, none=True)
-    if (status == "verified") != (reason is None):
-        raise ValueError("only a verified finding has no reason")
+    if (status == "verified" and not widened) != (reason is None):
+        raise ValueError("only a verified finding without a widened column has no reason")
     budget = exact_keys(expect(doc, "budget", dict), (*LIMITS, "max_footer_bytes", *(("max_metadata_bytes",) if version == 2 else ())), (), "budget")
     validate_budget(**budget)
     if version == 2 and (type(budget["max_metadata_bytes"]) is not int or budget["max_metadata_bytes"] < 1):
@@ -906,6 +955,8 @@ def validate_finding(doc: dict[str, Any]) -> dict[str, Any]:
     if not files or not fields or len(set(files)) != len(files) or files != sorted(files):
         raise ValueError("a verified finding needs unique, path-ordered files and non-empty fields")
     _check_fields(fields, keys, kind, len(files))
+    if {"widened" in f for f in fields} != {"widened" in doc} or {f["name"] for f in fields if f.get("widened")} != {w["column"] for w in widened}:
+        raise ValueError("widened: the finding lists exactly the columns that carry the flag, and every field carries it when the finding does")  # W5
     if kind == "parquet-group" and all(f.get("missing_in", 0) > 0 for f in fields):
         raise ValueError("a Parquet group needs a column that every file read has: without one the check would have ended as blocked")  # G4
     if version == 2:
@@ -1010,13 +1061,31 @@ def _check_conflicts(conflicts: Any, status: str) -> None:
             expect(c[side], "file", str)
 
 
+def _check_widened(widened: Any, status: str) -> list[dict[str, Any]]:
+    """W5: only a verified finding widens, each column once, from number or boolean types to STRING."""
+    if not isinstance(widened, list) or (widened and status != "verified"):
+        raise ValueError("widened is a list, and only a verified finding has entries")
+    seen: set[str] = set()
+    for w in widened:
+        exact_keys(w, ("column", "from", "to"), (), "widened entry")
+        column, sources = expect(w, "column", str), string_list(w["from"], "from")
+        if expect(w, "to", str) != "STRING" or column in seen or not sources or len(set(sources)) != len(sources):
+            raise ValueError("a widened entry names its column once, at least one source type once each, and the target STRING")
+        for source in sources:  # a type name as the finding writes it: the physical type, then the annotation when there is one
+            physical, _, logical = source.partition(" ")
+            if map_datatype(physical, logical or None) not in ("Boolean", "Integer", "Float"):
+                raise ValueError("only numbers and booleans widen to STRING")
+        seen.add(column)
+    return widened
+
+
 def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str, read: int) -> None:
     """``read`` is the number of files the columns were read from; a Parquet group counts the files that miss
     each column (``missing_in``, G5) and the files where it is empty (``empty_in``, E2), and a column empty
     wherever it is present is ``unknown`` and has no type (E3). A finding of 0.4.0 or earlier has none of these."""
     names: set[str] = set()
     for f in fields:
-        exact_keys(f, FIELD_KEYS, ("missing_in", "empty_in", "unknown") if kind == "parquet-group" else (), "field")
+        exact_keys(f, FIELD_KEYS, ("missing_in", "empty_in", "unknown", "widened") if kind == "parquet-group" else (), "field")
         column = expect(f, "name", str)
         unknown = expect(f, "unknown", bool) if "unknown" in f else False
         physical, datatype = expect(f, "physical", str, none=unknown), expect(f, "datatype", str, none=unknown)
@@ -1030,6 +1099,8 @@ def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str, read
         empty = expect(f, "empty_in", int) if "empty_in" in f else 0
         if not 0 <= empty <= read - missing or (empty > 0 and not nullable) or (empty == read - missing) != unknown:
             raise ValueError("empty_in counts files that have the column, only a nullable column is empty somewhere, and a column is unknown exactly when it is empty wherever it is present")
+        if "widened" in f and (expect(f, "widened", bool) and (unknown or (physical, logical, datatype) != ("BYTE_ARRAY", "STRING", "String"))):
+            raise ValueError("a widened column is a string")
         if unknown and (physical is not None or logical is not None or datatype is not None):
             raise ValueError("an unknown column has no type")
         if unbindable_name(column) is not None or column.lower() in names or (kind not in TABLES and column.lower() in {k.lower() for k in keys}):
@@ -1059,10 +1130,12 @@ def _check_hive_binding(path: str, keys: list[str], files: list[str]) -> None:
                 raise ValueError("file segments must follow the partition key sequence")
 
 
-def check_group_options(as_format: str | None, files: str | None, sample: int | None) -> None:
+def check_group_options(as_format: str | None, files: str | None, sample: int | None, widen: str | None = None) -> None:
     """G3: the selection options of a Parquet group are checked first, before a root, an inventory or a store is looked at."""
     if (files is not None or sample is not None) and as_format != "parquet-group":
         raise ValueError("files and sample are only allowed with as_format parquet-group")
+    if widen is not None and (widen != "string" or as_format != "parquet-group"):
+        raise ValueError('widen is only allowed as "string" and with as_format parquet-group')  # W1
     if files is not None and (not isinstance(files, str) or not files):
         raise ValueError("files must be a non-empty glob for the file names")
     if sample is not None and (type(sample) is not int or not 2 <= sample <= MAX_SAMPLE):
@@ -1099,6 +1172,7 @@ async def inspect(
     table: str | None = None,
     files: str | None = None,
     sample: int | None = None,
+    widen: str | None = None,
 ) -> dict[str, Any]:
     """Inspect exactly one selection of an inventory afresh (I1). Nothing is read before
     document, path, name, root and connection agree; a missing extra raises ImportError.
@@ -1107,6 +1181,9 @@ async def inspect(
     case-sensitive glob (at least two must remain), and reads every footer, or with ``sample`` (2 to 1000)
     that many files spread over the sorted selection, first and last included (G3, G4). The result is the
     union of the columns read: ``verified`` for all files, ``sampled`` for some, never a binding for a sample.
+    ``widen="string"`` (only for a Parquet group; spec 0007) makes a column that is one string type and
+    otherwise numbers or booleans in the files a string: the finding stays ``verified`` and lists it in
+    ``widened``; any other combination of types stays ``blocked``.
 
     ``as_format="delta"`` binds the current state of a Delta table from its log alone (T2): classic
     checkpoints and contiguous commits below the allowed root, never a data file, under the
@@ -1126,7 +1203,7 @@ async def inspect(
     validate_budget(**limits)
     if as_format not in (None, "parquet-group", "pydala", "delta", "iceberg", "ducklake"):
         raise ValueError("as_format must be parquet-group, pydala, delta, iceberg or ducklake")
-    check_group_options(as_format, files, sample)
+    check_group_options(as_format, files, sample, widen)
     if as_format == "iceberg" and metadata_path is None:
         raise ValueError("an Iceberg table needs metadata_path: the current metadata file, confirmed by the caller, relative to the table root")
     if metadata_path is not None and (as_format != "iceberg" or not isinstance(metadata_path, str) or not _iceberg.plain(metadata_path)):
@@ -1170,4 +1247,4 @@ async def inspect(
         store = spec.open()
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise ValueError("name must match [A-Za-z_][A-Za-z0-9_]{0,127}")
-    return await _unwrap(_inspect_store(store, spec, candidate, name, limits, decoder, as_format, metadata_path, catalog_file, schema, table, files, sample))
+    return await _unwrap(_inspect_store(store, spec, candidate, name, limits, decoder, as_format, metadata_path, catalog_file, schema, table, files, sample, widen))

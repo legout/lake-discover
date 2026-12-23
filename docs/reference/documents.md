@@ -89,6 +89,18 @@ Every field of a `parquet-group` finding carries `empty_in` (default 0) and `unk
 
 The new keys are additive and the document keeps `version: 1` for inventories and findings: a reader that ignores unknown keys can ignore them. The strict validation of this package from before spec 0006 (0.3.1 and the development state before it) does not ignore them: it refuses a finding with `conflicts`, `empty_in` or `unknown` and an inventory with `name_families`.
 
+#### Type widening to STRING
+
+Unreleased (spec 0007). Real lakes drift: the same column is a `DOUBLE` with values in one file and a `STRING` in another, which is no empty column and still blocks. `inspect --as parquet-group --widen string` (Python `widen="string"`) accepts that case on request; without it every type conflict stays `blocked` as before and the document has none of the keys below. Any other value of `widen`, and `widen` with another kind than `parquet-group`, is invalid input (exit code 2, `ValueError`) before any access.
+
+- A column is widened when the types of the files where it is not empty (see above) are exactly one `BYTE_ARRAY` with the `STRING` annotation and otherwise only numbers (`INT32`, `INT64`, `FLOAT`, `DOUBLE`, with or without an `INTEGER` annotation) or `BOOLEAN`. Every other combination stays `blocked` with the usual `conflicts` entry: `DOUBLE` against a timestamp, a decimal or a date, and two different number types without a string (`INT32` against `INT64`). A column that is empty in one file and a string in another is no widening: the rule of spec 0006 applies and nothing is listed. A footer without statistics that collides still ends as `incomplete`.
+- The finding stays `verified` (or `sampled`, for the files read). The column is `String` with `physical: BYTE_ARRAY`, `logical: STRING` and `widened: true`; in a finding made with `widen` every field carries `widened`, `false` for the others. The finding carries `widened: [{column, from: [type names], to: "STRING"}]`, empty when nothing was widened. `from` names the number and boolean types the files held, sorted, in the notation of `conflicts` (`DOUBLE`, `INT32 INTEGER(8,true)`). `reason`, which is null for every other `verified` finding, is the display text `widened to STRING: column 'E' from DOUBLE; …`; it never quotes a name outside the plain alphabet, `column` in the list is the name as written.
+- Numbers become text: the widened column is a string for every reader of the finding, and a number is only as readable as the consumer's cast makes it (`1.5` and `1.50` are different texts). The finding says nothing about the values.
+
+Offline validation and export, additionally: `widened` only on a `parquet-group`, only as a list, entries only in a `verified` finding, each with `column`, a non-empty `from` of unique number or boolean types and `to: "STRING"`; the columns of the entries are exactly the fields with `widened: true`, such a field is `BYTE_ARRAY` `STRING`, the field flag and the finding key come together, and a `verified` finding has a `reason` exactly when it lists a widened column.
+
+The keys are additive and the document keeps `version: 1`, but older readers refuse them: the strict validation of 0.3.1 and of the development state before spec 0007 rejects `widened` in a finding and in a field. Findings without `widen` are unchanged and valid for every reader.
+
 Offline validation and export refuse:
 
 - a `sampled` finding, of any kind, and a `sample` that is not null;
@@ -96,6 +108,7 @@ Offline validation and export refuse:
 - a `missing_in` that is not smaller than the number of `files`, that is negative or not an integer, or that is above zero for a column with `nullable: false`;
 - `empty_in` or `unknown` outside the fields of a `parquet-group`, an `empty_in` above the number of files that have the column, above zero for a column with `nullable: false`, an `unknown` column with a type, and a column that is empty wherever it is present without `unknown: true` (or the reverse);
 - `conflicts` on any kind other than `parquet-group`, entries that are not `{column, a: {type, file}, b: {type, file}}`, and entries in a finding that is not `blocked`;
+- an inconsistent `widened` (see [type widening](#type-widening-to-string));
 - a group in which every column is missing in at least one file, because such a check would have ended as `blocked` (no shared column).
 
 ### Column names
@@ -149,6 +162,7 @@ Export produces an Ossie `0.3.0.dev0` model with one dataset per finding. Only a
 - The identifier is the Parquet name itself when it matches `[A-Za-z_][A-Za-z0-9_]{0,127}`. Otherwise it is derived: every other character becomes `_`, a result that starts with a digit gets a `c` in front, and it is cut to 128 characters. `487` becomes `c487`, `order number` becomes `order_number` and `Messwert [mm]` becomes `Messwert__mm_`.
 - The expression is the Parquet name in double quotes with each embedded double quote doubled, and nothing else: `"487"`, `"order number"` and `"a"" + ""b"` for the name `a" + "b`, whose identifier is `a_____b`.
 - A column with `unknown: true` (empty in every file read) refuses the whole export and is named in the error: it has no type to release.
+- A widened column (spec 0007, `widened: true`) is a `String` whose expression is `CAST("<name>" AS VARCHAR)`, the name quoted as above, and whose `description` says that it was widened to STRING from the listed types and cast to text. It is the only field with a description. A reader that does not know the widening sees the type `String`; numbers become text.
 - Two fields of one dataset with the same identifier, letter case ignored (`a-b` and `a_b`), refuse the whole export, also beside other valid findings. Nothing is renamed silently; the findings stay `verified`.
 
-The draft includes no physical paths, partitions, credentials, relationships, or descriptions. It is not an executable binding: keep the findings and arrange the logical sources separately. Export validates the entire input and fails without a partial model on any conflict or unverified finding.
+The draft includes no physical paths, partitions, credentials or relationships, and no descriptions except the note on a widened column. It is not an executable binding: keep the findings and arrange the logical sources separately. Export validates the entire input and fails without a partial model on any conflict or unverified finding.

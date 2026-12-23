@@ -140,6 +140,7 @@ The `evidence` of the group names up to ten families, largest first and then by 
 | --- | --- |
 | `--files GLOB` | Only with `--as parquet-group`. Keeps the files of the group whose name matches the case-sensitive glob (`*`, `?`, `[…]`), compared with the file name without its path, like `find --name`. At least two files must match. The glob is not recorded in the finding and never quoted in a reason. |
 | `--sample N` | Only with `--as parquet-group`, integer from 2 to 1000. Reads the footers of `N` files instead of all of the selection. |
+| `--widen string` | Only with `--as parquet-group`; `string` is the only value (unreleased, spec 0007). A column that is one string type and otherwise numbers or booleans in the files becomes a `String` column instead of a type conflict. See [documents](documents.md#type-widening-to-string). |
 
 An empty glob, a `--sample` outside 2 to 1000, either option without `--as parquet-group`, and a selection that is not a pure group are invalid input with exit code 2. The first three are checked before the root or the inventory file is read or any storage is touched. Whether the path names a pure group is decided from the inventory: the inventory file is read and validated first (a missing or unreadable file is exit code 1), then a selection that is not eligible is exit code 2, still before any storage access. The group is always listed again, and the glob is applied to that fresh listing; the folder must still hold only Parquet files, so a foreign entry blocks even when the glob would not select it. Zero or one match is `blocked` ("selection is not a group") without any footer access.
 
@@ -148,7 +149,7 @@ Without `--sample`, every file of the selection is read. With `--sample N` and `
 Reading goes through the files in path order and stops at the first hindering observation. The files are compatible when:
 
 - they share at least one column; fully disjoint schemas block;
-- a column that occurs in several files has the same Parquet type everywhere, physical and logical; there is no widening, so INT32 against INT64 blocks with `schema conflict`;
+- a column that occurs in several files has the same Parquet type everywhere, physical and logical; there is no widening unless `--widen string` asks for it (and then only to a string), so INT32 against INT64 blocks with `schema conflict`;
 - a column missing in at least one file belongs to the union schema and is `nullable: true`; otherwise its nullability is kept when it is the same in all files and `true` when it differs;
 - the columns keep the order of the first footer, then new columns in the order of their first appearance.
 

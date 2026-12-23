@@ -138,6 +138,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--as", dest="as_format", choices=("parquet-group", "pydala", "delta", "iceberg", "ducklake"), help="explicitly inspect a flat Parquet group, a PyDala layout, a Delta table (its log only), an Iceberg table (its metadata only) or a DuckLake table (its local catalog, read-only); never data files")
     p.add_argument("--files", metavar="GLOB", help="only with --as parquet-group: the files of the group whose name matches this case-sensitive glob (like find --name, on the file name without its path); at least two must remain")
     p.add_argument("--sample", metavar="N", type=int, help="only with --as parquet-group: read N files (2 to 1000) spread over the sorted selection, first and last included, instead of all; the result is sampled, binds nothing and cannot be exported")
+    p.add_argument("--widen", metavar="TYPE", choices=("string",), help="only with --as parquet-group: the only value is string; a column that is one string type and otherwise numbers or booleans in the files becomes a string (listed in widened) instead of a type conflict; every other combination stays blocked")
     p.add_argument("--max-metadata-bytes", type=int, default=DEFAULT_MAX_METADATA_BYTES, help="metadata byte budget for v2 findings (for ducklake: the largest catalog file, including its write-ahead log, that is opened")
     p.add_argument("--metadata-path", metavar="PATH", help="Iceberg only, required with --as iceberg: the current metadata file confirmed by the caller, relative to the table root (for example metadata/00002-<uuid>.metadata.json); no newest or largest name is ever chosen by itself")
     p.add_argument("--catalog", metavar="FILE", help="DuckLake only, required with --as ducklake: a local DuckDB catalog file, opened read-only by the ducklake extra; its data paths are resolved below the root")
@@ -186,7 +187,7 @@ def _scan(args: argparse.Namespace) -> int:
 
 
 def _inspect(args: argparse.Namespace) -> int:
-    check_group_options(args.as_format, args.files, args.sample)  # invalid options end here, before the root or the inventory is touched
+    check_group_options(args.as_format, args.files, args.sample, args.widen)  # invalid options end here, before the root or the inventory is touched
     connection = _connection(args)
     spec = plan_root(args.root, **connection)
     limits = _limits(args, "max_footer_bytes")
@@ -203,7 +204,7 @@ def _inspect(args: argparse.Namespace) -> int:
             raise ValueError("inspect needs INVENTORY and --path, unless --as ducklake selects a table by --catalog, --schema and --table")
         inventory = documents.load_document(args.inventory)
     with _report(args, "inspect", spec.store) as report:
-        finding = asyncio.run(inspect(args.root, inventory, path=args.path, name=args.name, as_format=args.as_format, metadata_path=args.metadata_path, max_metadata_bytes=args.max_metadata_bytes, catalog=args.catalog, schema=args.schema, table=args.table, files=args.files, sample=args.sample, **connection, **limits))
+        finding = asyncio.run(inspect(args.root, inventory, path=args.path, name=args.name, as_format=args.as_format, metadata_path=args.metadata_path, max_metadata_bytes=args.max_metadata_bytes, catalog=args.catalog, schema=args.schema, table=args.table, files=args.files, sample=args.sample, widen=args.widen, **connection, **limits))
     documents.write_output(
         args.out, documents.dump_json(finding) if args.format == "json" else documents.dump_yaml(finding), source=spec.local
     )
