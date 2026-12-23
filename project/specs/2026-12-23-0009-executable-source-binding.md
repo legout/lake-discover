@@ -18,7 +18,7 @@ Ariadne liest heute nur `read_parquet('<ein Pfad>')` ohne Optionen und nur lokal
 
 **B1 · Opt-in.** `export_ossie(..., bind=True)`, CLI `export ossie --bind`. Ohne Angabe bleibt `source` der logische Name wie bisher.
 
-**B2 · Form und Auswahl.** `source: read_parquet('<Wurzel>/<Pfad>/<Glob>')`, `'` verdoppelt, der Wurzelpunkt `.` entfällt. Neue Gruppenbefunde speichern die Auswahl ausdrücklich (`files`, `null` = ganze Gruppe); fehlt der Schlüssel, ist nur der gebundene Gruppenexport gesperrt. Ganze Gruppe: `*.parquet`; einzelne Datei: ihr Pfad.
+**B2 · Form und Auswahl.** `source: read_parquet('<Wurzel>/<Pfad>/<Glob>')`, `'` verdoppelt, der Wurzelpunkt `.` entfällt. Neue Gruppenbefunde speichern die Auswahl ausdrücklich (`selection`: der `files`-Glob, `null` = ganze Gruppe; `files` ist schon die Dateiliste); fehlt der Schlüssel, ist nur der gebundene Gruppenexport gesperrt. Ganze Gruppe: `*.parquet`; einzelne Datei: ihr Pfad.
 
 **B3 · Ablehnen statt raten.** Der ganze Export scheitert mit Begründung, wenn: eine Datei des Befunds nicht auf den Glob passt; der Glob bei DuckDB nicht dasselbe trifft wie beim Prüfen (nur `*` und `?` im Dateinamen; kein `**`, keine `[...]`; bei S3 kein `?`); Wurzel oder Pfad Glob-Zeichen enthalten; die Auswahlart weder Parquet-Gruppe noch Parquet-Datei ist; eine Spalte nicht verlustfrei als ihr befundeter Typ gelesen werden kann (leere Spalte mit anderem Typ, etwa leeres `DOUBLE` neben `INT64` oder leeres `DATE` neben `INT64`; der Befund hält das fest).
 

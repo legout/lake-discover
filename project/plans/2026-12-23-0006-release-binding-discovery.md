@@ -1,6 +1,6 @@
 # 0006 · Plan: 0.4.0, ausführbares Binding, DuckLake und DuckDB
 
-Planrevision 1, angenommen am 23.12.2026 („ok. fix first und M24 umsetzen“). **Zur Ausführung freigegeben ist nur M24.** Grundlage: [0009 Revision 2](../specs/2026-12-23-0009-executable-source-binding.md) und [0010 Revision 2](../specs/2026-12-23-0010-ducklake-and-duckdb-discovery.md), beide angenommen. Der Plan erteilt darüber hinaus keine Ausführungs-, Push- oder Release-Freigabe.
+Planrevision 1, angenommen am 23.12.2026 („ok. fix first und M24 umsetzen“). Zur Ausführung freigegeben: M24, M25 und (23.12.2026, „Vorher M28“) M28, danach M34. M28 wird vor M27 gezogen: Es hängt nicht von der Frage des SQL-Einschlusses in Ariadne ab. Grundlage: [0009 Revision 2](../specs/2026-12-23-0009-executable-source-binding.md) und [0010 Revision 2](../specs/2026-12-23-0010-ducklake-and-duckdb-discovery.md), beide angenommen. Der Plan erteilt darüber hinaus keine Ausführungs-, Push- oder Release-Freigabe.
 
 Für jeden Schritt gilt: zuerst fehlschlagende Tests mit Erwartungen aus der Spec; volle Suite unter `tests/sandbox.sh` mit isoliertem HOME und `UV_OFFLINE=1`; keine echten Cloud-Zugriffe; ein Writer je Schritt; lokaler Commit.
 
@@ -35,6 +35,14 @@ M28 und M29 sind nach M27 unabhängig; M30 braucht M29.
 
 Reihenfolge M31 → M32 → M33. Abschnitt C ist von B unabhängig, ändert aber dieselben Module (`inspection.py`, `inventory.py`); deshalb nicht parallel zu M28.
 
+## Abschnitt D · Katalog-Export (0011)
+
+| Schritt | Inhalt | Nachweis |
+|---|---|---|
+| **M34** | K1–K5; nutzt die von M28 festgehaltenen Typen leerer Dateien | 0011 Abnahme 1–5, unabhängiges Review |
+
+Nach M28.
+
 ## Risiken
 
 - A3 lässt sich mit DuckDB allein nicht erfüllen und braucht eine SQL-Prüfung in Ariadne (klärt M27).
@@ -43,4 +51,4 @@ Reihenfolge M31 → M32 → M33. Abschnitt C ist von B unabhängig, ändert aber
 
 ## Nicht im Plan
 
-DuckDB-Katalog-Export (noch keine Spec), Postgres- und SQLite-Kataloge.
+Postgres- und SQLite-Kataloge.
