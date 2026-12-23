@@ -479,10 +479,11 @@ def test_nothing_is_downloaded_under_the_sandbox(sandbox, monkeypatch):
 
 def test_the_independent_writer_stays_out_of_the_product():
     src = Path(lake_discover.__file__).parent
-    users = [p for p in src.rglob("*.py") if "duckdb" in p.read_text()]
-    assert [p.name for p in users] == ["_ducklake.py"]  # DuckDB is imported on demand, by the one reader of the catalog
-    text = users[0].read_text()
-    assert [line for line in text.splitlines() if line.startswith("import duckdb")] == [] and text.count("        import duckdb") == 1
+    users = [p for p in src.rglob("*.py") if "import duckdb" in p.read_text()]
+    assert sorted(p.name for p in users) == ["_ducklake.py", "duckdb_export.py"]  # DuckDB is imported on demand, by the reader of the catalog and by the .duckdb export (0011)
+    for user in users:
+        text = user.read_text()
+        assert [line for line in text.splitlines() if line.startswith("import duckdb")] == [] and text.count("        import duckdb") == 1
     runtime, groups = (src.parents[1] / "pyproject.toml").read_text().split("[dependency-groups]")
     assert "duckdb" not in runtime.split("[project.optional-dependencies]")[0]  # never a mandatory dependency
     assert '"duckdb' in runtime and '"duckdb' in groups  # the ducklake extra and the development group only

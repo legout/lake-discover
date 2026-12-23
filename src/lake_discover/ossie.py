@@ -83,26 +83,26 @@ def reads_beside_a_string(physical: str, logical: str | None) -> bool:
     return datatype is not None and not _utc_time(logical) and not (datatype == "Decimal" and physical.startswith("BYTE_ARRAY"))
 
 
-def _lossless(finding: dict[str, Any], f: dict[str, Any]) -> None:
-    """0009 B3: DuckDB reads the files of a column under one type and gives back what the finding says only for a type shown to
+def check_lossless(finding: dict[str, Any], f: dict[str, Any], action: str = "bind") -> None:
+    """0009 B3 (and 0011 K2, with ``action="export"``): DuckDB reads the files of a column under one type and gives back what the finding says only for a type shown to
     do so. Two cases are refused: a column type DuckDB reads otherwise, and an empty file of another type than a column that
     is not a string (a large INT64 beside an empty DOUBLE becomes a DOUBLE; beside a string only the types in
     ``reads_beside_a_string``). An older finding does not say what its empty files are."""
     where = f"column {f['name']!r} of dataset {finding['name']!r}"
     own = (f["physical"], f["logical"])
     if not reads_exactly(*own):
-        raise ValueError(f"cannot bind {where}: DuckDB does not read its type as the finding names it (a DECIMAL above 38 digits, a DECIMAL in a BYTE_ARRAY or a TIME adjusted to UTC); nothing is exported")
+        raise ValueError(f"cannot {action} {where}: DuckDB does not read its type as the finding names it (a DECIMAL above 38 digits, a DECIMAL in a BYTE_ARRAY or a TIME adjusted to UTC); nothing is exported")
     if not f.get("empty_in"):
         return
     if "empty_types" not in f:
-        raise ValueError(f"cannot bind {where}: it is empty in some files and the finding does not record their types (inspect it again); nothing is exported")
+        raise ValueError(f"cannot {action} {where}: it is empty in some files and the finding does not record their types (inspect it again); nothing is exported")
     types = [type_pair(t) for t in f["empty_types"]]
     if f["datatype"] == "String":
         fine = all(reads_beside_a_string(*t) for t in types)
     else:
         fine = all(same_type(t, own) for t in types)
     if not fine:
-        raise ValueError(f"cannot bind {where}: a file where it is empty has a type with which DuckDB would read the values differently (another type, a binary, a UUID or a JSON); nothing is exported")
+        raise ValueError(f"cannot {action} {where}: a file where it is empty has a type with which DuckDB would read the values differently (another type, a binary, a UUID or a JSON); nothing is exported")
 
 
 def export_ossie(findings: list[dict[str, Any]], *, model: str, unknown: str = "error", bind: bool = False) -> dict[str, Any]:
@@ -143,7 +143,7 @@ def export_ossie(findings: list[dict[str, Any]], *, model: str, unknown: str = "
                     continue
                 raise ValueError(f"column {f['name']!r} of dataset {finding['name']!r} is empty in every file read: its type is undetermined; nothing is exported")
             if bind:
-                _lossless(finding, f)
+                check_lossless(finding, f)
             identifier = ossie_name(f["name"])
             if identifier.lower() in identifiers:  # two Parquet names may derive the same identifier; nothing is renamed silently
                 raise ValueError(f"two fields of dataset {finding['name']!r} derive the same Ossie name; nothing is exported")

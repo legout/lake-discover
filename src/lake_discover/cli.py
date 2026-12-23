@@ -16,6 +16,7 @@ from typing import Any, NoReturn
 from lake_discover import _ducklake, documents
 from lake_discover._progress import Progress, reporting
 from lake_discover._store import plan_root, validate_budget
+from lake_discover.duckdb_export import CatalogError, export_sql, write_duckdb
 from lake_discover.inspection import (
     DEFAULT_MAX_FOOTER_BYTES,
     DEFAULT_MAX_METADATA_BYTES,
@@ -162,13 +163,17 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default="-", help="new local output file (default: stdout); never overwritten")
     _connection_arguments(p)
     _budget_arguments(p)
-    p = commands.add_parser("export", help="build a model draft offline from findings; no source is contacted")
-    p.add_argument("kind", choices=("ossie",), help="target format")
-    p.add_argument("findings", nargs="+", help="local inspection v1 documents (YAML or JSON)")
-    p.add_argument("--model", required=True, help="name of the semantic model")
-    p.add_argument("--unknown", choices=("error", "skip"), default="error", help="a column that is empty in every file read has no type: error (default) refuses the export and names it, skip leaves the column out and names it in the dataset description")
-    p.add_argument("--bind", action="store_true", help="write each dataset's source as read_parquet('<root>/<path>/<glob>') instead of the logical name, for Parquet files and groups of a local path or s3://bucket/prefix: the model then discloses the root (never an endpoint, profile, region or key) and is only as current as the files at that path; anything it cannot read exactly as it was checked is refused")
+    p = commands.add_parser("export", help="build a model draft offline from findings (ossie), or one DuckDB view per dataset as a .sql script (offline) or a .duckdb file (not offline)")
+    p.add_argument("kind", choices=("ossie", "duckdb"), help="target format")
+    p.add_argument("findings", nargs="+", help="local inspection documents (YAML or JSON)")
+    p.add_argument("--model", help="ossie only, required: name of the semantic model")
+    p.add_argument("--unknown", choices=("error", "skip"), default="error", help="a column that is empty in every file read has no type: error (default) refuses the export and names it, skip leaves the column out and names it in the dataset description (ossie), in a comment (duckdb .sql) or on stderr (duckdb .duckdb)")
+    p.add_argument("--bind", action="store_true", help="ossie only: write each dataset's source as read_parquet('<root>/<path>/<glob>') instead of the logical name, for Parquet files and groups of a local path or s3://bucket/prefix: the model then discloses the root (never an endpoint, profile, region or key) and is only as current as the files at that path; anything it cannot read exactly as it was checked is refused")
     _output_arguments(p, formats=("yaml",))
+    p.add_argument("--root", help="duckdb with a .duckdb file only: the root of the findings as it was inspected (required for an S3 root, with its connection options below); every finding must have this root and connection")
+    _connection_arguments(p)
+    p.add_argument("--deadline", type=float, help="duckdb with a .duckdb file only: seconds for building the file (default 120)")
+    p.add_argument("--call-timeout", type=float, help="duckdb with a .duckdb file only: seconds per DuckDB statement (default 30), at most the remaining time")
     return parser
 
 
@@ -294,13 +299,56 @@ def _find(args: argparse.Namespace) -> int:
 
 
 def _export(args: argparse.Namespace) -> int:
+    only_duckdb = [args.root, args.deadline, args.call_timeout, *(getattr(args, dest) for dest in CONNECTION_DESTS)]
+    if args.kind == "duckdb":
+        if args.model is not None or args.bind:
+            raise ValueError("--model and --bind belong to export ossie")
+        return _export_duckdb(args)
+    if args.model is None:
+        raise ValueError("export ossie needs --model")
+    if any(value not in (None, False) for value in only_duckdb):
+        raise ValueError("--root, the connection options and the budgets belong to export duckdb")
     documents.check_target(args.out, None)
     findings = [documents.load_document(path) for path in args.findings]
     model = export_ossie(findings, model=args.model, unknown=args.unknown, bind=args.bind)
+    _outside_local_roots(args.out, findings)
+    documents.write_output(args.out, documents.dump_yaml(model), source=None)
+    return 0
+
+
+def _outside_local_roots(out: str, findings: list[dict[str, Any]]) -> None:
     for finding in findings:  # offline: every local root a finding names is a source the target must stay outside of
         if finding["connection"]["store"] == "file":
-            documents.check_target(args.out, Path(finding["root"]))  # canonical: validate_finding ran inside export_ossie
-    documents.write_output(args.out, documents.dump_yaml(model), source=None)
+            documents.check_target(out, Path(finding["root"]))  # canonical: validate_finding ran inside the export
+
+
+CONNECTION_DESTS = ("connection_ref", "endpoint_url", "allow_http", "region", "access_key_id", "secret_access_key", "session_token", "secret_access_key_stdin", "profile", "auth", "account")
+
+
+def _export_duckdb(args: argparse.Namespace) -> int:
+    suffix = Path(args.out).suffix.lower() if args.out != "-" else ".sql"
+    if suffix not in (".sql", ".duckdb"):
+        raise ValueError("export duckdb needs --out ending in .sql or .duckdb, or - for the script on stdout")
+    documents.check_target(args.out, None)
+    database = suffix == ".duckdb"
+    given = [args.root, args.deadline, args.call_timeout, *(getattr(args, dest) for dest in CONNECTION_DESTS)]
+    if not database and any(value not in (None, False) for value in given):
+        raise ValueError("--root, the connection options and the budgets belong to a .duckdb file: a script is written from the findings alone")
+    findings = [documents.load_document(path) for path in args.findings]
+    if not database:
+        script = export_sql(findings, unknown=args.unknown)
+        _outside_local_roots(args.out, findings)
+        documents.write_output(args.out, script, source=None)
+        return 0
+    if args.root is None and any(value not in (None, False) for value in (getattr(args, dest) for dest in CONNECTION_DESTS)):
+        raise ValueError("the connection options need --root")
+    spec = plan_root(args.root, **_connection(args)) if args.root is not None else None
+    left_out = write_duckdb(
+        findings, args.out, spec=spec, unknown=args.unknown,
+        deadline_s=120.0 if args.deadline is None else args.deadline, call_timeout_s=30.0 if args.call_timeout is None else args.call_timeout,
+    )
+    for note in left_out:  # stderr: stdout stays free for documents
+        print(f"note: left out, empty in every file read (type undetermined): {note}", file=sys.stderr)
     return 0
 
 
@@ -311,7 +359,7 @@ def main(argv: list[str] | None = None) -> None:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(2)
-    except ImportError as e:
+    except (ImportError, CatalogError) as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:

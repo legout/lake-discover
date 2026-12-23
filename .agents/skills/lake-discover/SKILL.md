@@ -85,6 +85,8 @@ Export validates every finding and is all-or-nothing: one unverified or conflict
 
 Only when the user asks for a model a consumer can read directly, add `--bind` (unreleased, spec 0009): each `source` becomes `read_parquet('<root>/<path>/<glob>')` for a Parquet file or group of a local path or an S3 prefix. Say before you run it that **the model then discloses the root** (a local path or `s3://bucket/prefix`, never an endpoint, profile or key) and that it is no snapshot (files added later that match the glob are read too). It refuses the whole export for every other kind or store, for a group finding from before this option (inspect it again), for glob characters, and for a column that is empty in a file of another type than the column; report that refusal, do not work around it, and never add `--bind` on your own.
 
+Only when the user asks for DuckDB views (unreleased, spec 0011): `lake-discover export duckdb orders.yaml customers.yaml --out catalog.sql` writes one view per verified dataset over the exact file list of its finding, offline and without an extra. `--out catalog.duckdb` writes the same views into a database file and is **the one export that is not offline**: it reads the files' footers, and for S3 it contacts the store, so the user names `--root` and the connection options as for `inspect` (they must match the findings) and DuckDB's `httpfs` must already be installed (it is never downloaded). Say that before you run it. It supports Parquet files and groups, Hive layouts and unpartitioned Delta tables; for anything else, or any case DuckDB would read differently, it refuses the whole export: report that refusal. A view shows the checked state only (new files do not appear).
+
 ## Credentials
 
 One mode per call, and the same mode for `scan`/`find` and `inspect`:
@@ -95,7 +97,7 @@ One mode per call, and the same mode for `scan`/`find` and `inspect`:
 - Direct keys: `--access-key-id ID` with `--secret-access-key-stdin` or the secret argument. Arguments show up in process lists and shell history, so prefer the environment or stdin.
 - `az://` and `onelake://` need `--auth azure-default` (`az://` also `--account NAME`); `gs://` needs `--auth gcp-adc`.
 
-Never put keys or tokens on a command line you show the user, never print the environment, and never write credentials into an inventory, a note or a chat. `export` needs no credentials at all.
+Never put keys or tokens on a command line you show the user, never print the environment, and never write credentials into an inventory, a note or a chat. `export ossie` and `export duckdb` to a `.sql` file need no credentials at all; a `.duckdb` file of S3 data needs the connection of the inspection.
 
 ## What you must not do
 

@@ -1,6 +1,6 @@
 # Python API reference
 
-The public exports are `scan`, `find`, `inspect`, `export_ossie`, and the CLI entry point `main` from `lake_discover`. The first four functions use plain dictionaries for inventories, search results, findings, and model drafts; they do not write documents. `scan`, `find` and `inspect` are asynchronous; `export_ossie` is synchronous.
+The public exports are `scan`, `find`, `inspect`, `export_ossie`, `export_sql`, and the CLI entry point `main` from `lake_discover`. The first four functions use plain dictionaries for inventories, search results, findings, and model drafts; `export_sql` returns text. None of them writes documents. `scan`, `find` and `inspect` are asynchronous; `export_ossie` and `export_sql` are synchronous.
 
 ```python
 import asyncio
@@ -121,6 +121,14 @@ def export_ossie(findings: list[dict], *, model: str, unknown: str = "error", bi
 Returns an Ossie `0.3.0.dev0` model draft from a non-empty list of verified findings. All inputs are validated before a model is returned; the function does not access storage. A column that is empty in every file read (`unknown: true`) has no type: `unknown="error"` (default) raises `ValueError` naming it, `unknown="skip"` leaves it out and names it in the description of its dataset; any other value raises `ValueError`. The CLI option is `export ossie --unknown error|skip`.
 
 `bind=True` (unreleased, spec 0009; CLI `export ossie --bind`) writes each dataset's `source` as `read_parquet('<root>/<path>/<glob>')` for a Parquet file or a Parquet group of a local path or an S3 prefix, and raises `ValueError` for everything it cannot bind exactly (see the [CLI reference](cli.md) and [documents](documents.md#recorded-types-of-empty-files-and-the-bound-source)); anything other than a `bool` raises as well. The model then discloses the root, so treat it like the path itself. `bound_source` of `lake_discover.ossie` is the one function that forms it. Without `bind` the model is what it was.
+
+## `export_sql`
+
+```python
+def export_sql(findings: list[dict], *, unknown: str = "error") -> str
+```
+
+Unreleased, spec 0011. Returns a script with one `CREATE VIEW` per verified finding, over the exact file list of the finding, from the findings alone: it contacts no storage, imports no DuckDB and writes nothing. Any input it cannot turn into a view exactly raises `ValueError` and nothing is produced (the cases are listed under `export duckdb` in the [CLI reference](cli.md)). `unknown` is as in `export_ossie`. S3 files get a comment that the one who runs the script creates the secret; the script never holds an endpoint, profile or key. The `.duckdb` file that the CLI can build instead is not offline and has no Python function.
 
 ## `main`
 
