@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from lake_discover import documents
-from lake_discover._store import RootSpec, validate_budget
+from lake_discover._store import RootSpec, region_name, validate_budget
 from lake_discover.inspection import validate_finding
 from lake_discover.ossie import check_lossless
 
@@ -222,6 +222,8 @@ class _Budget:
 
 def _credentials(spec: RootSpec, limit: float) -> dict[str, Any]:
     """The S3 credentials of the caller's connection, resolved within ``limit`` seconds (the SDK may start a process or ask a service)."""
+    if limit <= 0:  # no time left: the SDK may start a process, so it is not started at all
+        raise CatalogError("the deadline is exhausted before the S3 credentials were asked for; nothing is written")
     box: dict[str, Any] = {}
 
     def work() -> None:
@@ -249,9 +251,10 @@ def _secret(spec: RootSpec, limit: float) -> tuple[str, list[Any], list[str]]:
         options.append("SESSION_TOKEN ?")
         params.append(credential["token"])
         hidden.append(credential["token"])
-    if spec.region:
-        options.append("REGION ?")
-        params.append(spec.region)
+    # a secret without REGION signs with an empty region (measured, DuckDB 2.0.1 httpfs): the region is resolved as the store
+    # resolves it, the option or the profile, then AWS_REGION, AWS_DEFAULT_REGION and us-east-1
+    options.append("REGION ?")
+    params.append(region_name(spec.region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"))
     endpoint = spec.connection["endpoint"]
     if endpoint:
         parts = urlsplit(endpoint)

@@ -12,6 +12,7 @@ import math
 import os
 import secrets
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -114,21 +115,30 @@ def dump_json(doc: dict[str, Any]) -> str:
 
 def _is_below_by_identity(target: Path, source: Path) -> bool:
     """Is the target the source or inside it, by what the file system says (a case-insensitive spelling, a bind or an alias)?
-    A source that cannot be read is not an error here: the lexical rule has already been applied."""
+    The folders of the target as written and as resolved are both asked. A source that cannot be read is not an error here:
+    the lexical rule has already been applied."""
     try:
         wanted = os.stat(source)
     except OSError:
         return False
-    current = target.absolute().parent
-    while True:
-        try:
-            if os.path.samestat(os.stat(current), wanted):
-                return True
-        except OSError:
-            pass
-        if current.parent == current:
-            return False
-        current = current.parent
+    for start in (target.absolute().parent, target.resolve().parent):
+        current = start
+        while True:
+            try:
+                if os.path.samestat(os.stat(current), wanted):
+                    return True
+            except OSError:
+                pass
+            if current.parent == current:
+                break
+            current = current.parent
+    return False
+
+
+def _folded(path: Path) -> str:
+    """The spelling a case- and normalization-insensitive file system cannot tell apart (caseless matching of the Unicode standard)."""
+    fold = lambda text: unicodedata.normalize("NFD", text.casefold())  # noqa: E731
+    return fold(fold(str(path)))
 
 
 def check_target(out: str, source: Path | None, *, compare: str = "name") -> None:
@@ -136,7 +146,7 @@ def check_target(out: str, source: Path | None, *, compare: str = "name") -> Non
 
     The source is used lexically and never probed by default: an offline export must not stat or resolve a lake that may
     be unmounted. The target is denied when its lexical or its resolved path lies inside the source, which also covers an
-    alias directory pointing into the lake. ``compare="case"`` also compares the spellings ignoring letter case (still
+    alias directory pointing into the lake. ``compare="case"`` also compares the spellings ignoring letter case and Unicode normal form (still
     without looking at the source: a case-insensitive file system names the same folder by both); ``compare="identity"``
     asks the file system whether one of the target's folders is the source (for an export that reads the lake anyway).
     """
@@ -147,7 +157,7 @@ def check_target(out: str, source: Path | None, *, compare: str = "name") -> Non
         raise ValueError("output file exists; existing files are never overwritten")
     if source is not None:
         inside = lambda path: path == source or source in path.parents  # noqa: E731
-        folded = lambda path: compare == "case" and (str(path).casefold() + "/").startswith(str(source).casefold().rstrip("/") + "/")  # noqa: E731
+        folded = lambda path: compare == "case" and (_folded(path) + "/").startswith(_folded(source).rstrip("/") + "/")  # noqa: E731
         if inside(target.absolute()) or inside(target.resolve()) or folded(target.absolute()) or folded(target.resolve()) or (compare == "identity" and _is_below_by_identity(target, source)):
             raise ValueError("output must be outside the local source root")
 

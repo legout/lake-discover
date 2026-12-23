@@ -836,3 +836,56 @@ def test_an_option_that_is_zero_or_empty_is_still_given_and_belongs_to_a_databas
     assert (code, out) == (2, "") and err.startswith("error:") and os.listdir(work / "out") == []
     code, out, err = cli(capsys, "export", "ossie", path, "--model", "m", option, value)
     assert (code, out) == (2, "") and err.startswith("error:")
+
+
+# --- last pass ---------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("suffix", [".sql", ".duckdb"])
+def test_a_target_reached_through_a_link_into_the_root_by_another_spelling_is_refused(work, capsys, suffix):
+    root = work / "lake"
+    put(root / "inner/g/a.parquet", id=[1])
+    put(root / "inner/g/b.parquet", id=[2])
+    if not (work / "LAKE").exists():
+        pytest.skip("a case-sensitive file system: no second spelling of the root")
+    (work / "alias").symlink_to(work / "LAKE/inner", target_is_directory=True)  # an alias whose way into the root is spelled differently
+    path = files_of([check(root, "inner/g/", "g", as_format="parquet-group")], work)[0]
+    code, _, err = cli(capsys, "export", "duckdb", path, "--out", work / "alias" / f"x{suffix}", *(("--root", root) if suffix == ".duckdb" else ()))
+    assert code == 2 and "outside" in err and not (root / "inner" / f"x{suffix}").exists()
+
+
+@pytest.mark.parametrize("suffix", [".sql", ".duckdb"])
+def test_a_root_written_in_another_unicode_normal_form_is_the_same_root(work, capsys, suffix):
+    nfc, nfd = "Caf\u00e9", "Cafe\u0301"
+    root = work / nfc
+    put(root / "g/a.parquet", id=[1])
+    put(root / "g/b.parquet", id=[2])
+    path = files_of([check(root, "g/", "g", as_format="parquet-group")], work)[0]
+    code, _, err = cli(capsys, "export", "duckdb", path, "--out", work / nfd / f"x{suffix}", *(("--root", root) if suffix == ".duckdb" else ()))
+    assert code == 2 and "outside" in err and not (root / f"x{suffix}").exists()
+
+
+def test_credentials_are_not_even_asked_for_when_no_time_is_left(work, monkeypatch):
+    module = fake(monkeypatch)
+    spec = plan_root("s3://bucket/lake/", endpoint_url=ENDPOINT, allow_http=True, connection_ref=None, access_key_id=KEY, secret_access_key=SECRET)
+    asked = []
+    spec.credentials = lambda: asked.append(1) or {"access_key_id": KEY, "secret_access_key": SECRET, "token": None}
+    with pytest.raises(duckdb_export.CatalogError, match="deadline"):
+        duckdb_export.write_duckdb([s3_group()], str(work / "out/s3.duckdb"), spec=spec, deadline_s=1e-9)
+    time.sleep(0.1)  # a thread that had been started would have run by now
+    assert asked == [] and module.path is None and os.listdir(work / "out") == []
+
+
+@pytest.mark.parametrize(
+    "env, option, expected",
+    [({}, (), "us-east-1"), ({"AWS_DEFAULT_REGION": "eu-north-1"}, (), "eu-north-1"), ({"AWS_REGION": "eu-west-3", "AWS_DEFAULT_REGION": "eu-north-1"}, (), "eu-west-3"), ({"AWS_REGION": "eu-west-3"}, ("--region", "ap-south-1"), "ap-south-1")],
+)
+def test_the_secret_always_names_a_region_as_the_inspection_would_resolve_it(work, capsys, monkeypatch, s3_finding, env, option, expected):
+    """Measured with DuckDB 2.0.1 httpfs: a secret without REGION signs with an empty region, which AWS refuses."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    module = fake(monkeypatch)
+    code, _, err = cli(capsys, "export", "duckdb", s3_finding, "--out", work / "out/s3.duckdb", *S3_ARGS, *option)
+    assert code == 0, err
+    (secret,) = [params for sql, params in module.statements if "SECRET" in sql.upper()]
+    assert expected in secret
