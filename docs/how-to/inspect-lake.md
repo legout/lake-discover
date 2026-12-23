@@ -10,7 +10,7 @@ Choose **either** `scan` or `find` below. Both create `inventory.json` and refus
 lake-discover scan /data/lake --format json --out inventory.json
 ```
 
-Open the inventory and choose the exact root-relative `path` of either a `file` candidate ending in `.parquet` or a `hive` hint. A file group is selectable only explicitly, with `--as parquet-group` (development state, see [a large folder](#a-large-folder-of-parquet-files)). A Hive hint can be inspected even if its status is `uncertain`.
+Open the inventory and choose the exact root-relative `path` of either a `file` candidate ending in `.parquet` or a `hive` hint. A file group is selectable only explicitly, with `--as parquet-group` (see [a large folder](#a-large-folder-of-parquet-files)). A Hive hint can be inspected even if its status is `uncertain`.
 
 An incomplete scan exits with code 3 but still writes an inventory. You can inspect a listed candidate from that inventory: inspection checks the selected path again, even if an unrelated prefix was inaccessible. See [statuses](../reference/documents.md).
 
@@ -46,9 +46,6 @@ lake-discover inspect /data/lake inventory.json \
 Use a distinct logical name for each selection. A verified Hive finding includes every selected file and partition key; inspect checks all directories and file footers. If the result is `blocked` or `incomplete`, read its `reason` and run a fresh inspection after resolving the cause. The command exits with code 3 and writes the finding, but it contains no binding.
 
 ## A large folder of Parquet files
-
-!!! warning "Unreleased development state"
-    This section, with name families, `--files`, `--sample`, the `sampled` status and column names kept as written, describes the repository after 0.3.1. It is not in the 0.3.1 package on PyPI: there `--files` and `--sample` are refused with exit code 2 and a column name such as `487` blocks the finding. Run the commands from a checkout of the repository with `uv run --locked --extra parquet lake-discover …`.
 
 A folder of direct Parquet files is a `file-group` candidate. It carries `format: parquet` when at least two direct files belong to it, all of them are Parquet and no foreign entry (a subfolder, `_SUCCESS`, a CSV file) lies beside them; `find --format parquet` shows it as one row. Files that share a base name (the name without extension, with every UUID and every run of digits replaced) form a name family. The family is a hint from the listing, not a selection: its members are not candidates of their own and cannot be inspected alone, and the evidence of the group lists the families with their sizes.
 

@@ -10,10 +10,10 @@ description: Discover datasets in a data lake and draft Apache Ossie models from
 ## 1. Check the tool
 
 ```sh
-lake-discover --version    # 0.3.1 or newer
+lake-discover --version    # 0.4.0 or newer
 ```
 
-Missing: `uv tool install "lake-discover[parquet,aws,azure,rich]==0.3.1"` (Python 3.12+; add `gcs` for `gs://` roots and `ducklake` for DuckLake catalogs). The extras matter per command: `parquet` for Parquet and Delta inspection, `aws` for `--profile` and `--auth aws-chain`, `azure` for `az://` and `onelake://`, `gcs` for `gs://`, `ducklake` for DuckLake. Iceberg inspection and `export` need none. Without the needed extra a command exits with code 1 and an installation hint. When you hand commands to someone who runs them themselves, name the extras those commands need.
+Missing: `uv tool install "lake-discover[parquet,aws,azure,rich]==0.4.0"` (Python 3.12+; add `gcs` for `gs://` roots and `ducklake` for DuckLake catalogs). The extras matter per command: `parquet` for Parquet and Delta inspection, `aws` for `--profile` and `--auth aws-chain`, `azure` for `az://` and `onelake://`, `gcs` for `gs://`, `ducklake` for DuckLake. Iceberg inspection and `export` need none. Without the needed extra a command exits with code 1 and an installation hint. When you hand commands to someone who runs them themselves, name the extras those commands need.
 
 ## 2. List once: `scan` or `find`
 
@@ -28,7 +28,7 @@ lake-discover find ROOT --format parquet --name '*orders*' --progress --inventor
 - Output files must be new (nothing is overwritten) and outside a local root. `--progress` writes to stderr only.
 - Large lakes: the default budget stops after 120 s (`--deadline`) or 1000 listing calls (`--max-calls`). Raise both deliberately and say so.
 
-DuckLake is the exception: nothing is listed. `lake-discover find ROOT --format ducklake --catalog /lake/lake.ducklake --name orders` reads the catalog instead. A folder with `ducklake-<uuid>.parquet` or `-delete.parquet` file names is a `ducklake-marker` (unreleased): never select it or the files in it as loose Parquet. `inspect` blocks that with exit code 3 (or 2 for the marker itself) and the reason names `--as ducklake --catalog`; use the catalog, or ask the user where it is. Limits: partitioned tables show as `hive` in a scan and are only caught by `inspect`; files registered by hand under other names are not recognized; a strict older reader (0.3.1) refuses an inventory that holds the new kind.
+DuckLake is the exception: nothing is listed. `lake-discover find ROOT --format ducklake --catalog /lake/lake.ducklake --name orders` reads the catalog instead. A folder with `ducklake-<uuid>.parquet` or `-delete.parquet` file names is a `ducklake-marker`: never select it or the files in it as loose Parquet. `inspect` blocks that with exit code 3 (or 2 for the marker itself) and the reason names `--as ducklake --catalog`; use the catalog, or ask the user where it is. Limits: partitioned tables show as `hive` in a scan and are only caught by `inspect`; files registered by hand under other names are not recognized; a strict older reader (0.3.x) refuses an inventory that holds the new kind.
 
 ## 3. Read the status before the candidates
 
@@ -53,7 +53,7 @@ lake-discover inspect ROOT inventory.json --path finance/ --name finance --as pa
 lake-discover inspect ROOT --as ducklake --catalog /lake/lake.ducklake --schema main --table orders --name orders --out orders.yaml
 ```
 
-**Unreleased development state** (specs 0005 and 0006, not in the PyPI package 0.3.1): the group features below, `--files`, `--sample`, name families, `sampled` and column names kept as written need a checkout and `uv run --locked --extra parquet lake-discover …`. The published 0.3.1 refuses `--files` and `--sample` with exit code 2 and blocks names such as `487`: check `lake-discover inspect --help` for `--files`, and tell the user rather than working around it.
+The group features below (`--files`, `--sample`, name families, `sampled`, column names kept as written) need lake-discover 0.4.0: 0.3.x refuses `--files` and `--sample` with exit code 2 and blocks names such as `487`. If `lake-discover inspect --help` does not list `--files`, the tool is too old: tell the user rather than working around it.
 
 A folder with at least two direct Parquet files and no foreign entry (subfolder, `_SUCCESS`, CSV) is a `file-group` candidate with `format: parquet`; its `evidence` lists the name families. A family is a hint from the listing, not a selection, and a member cannot be inspected alone (exit code 2 with a new inventory). Select the group, all of it or by file name, and sample a large one first:
 
@@ -83,9 +83,9 @@ lake-discover export ossie orders.yaml customers.yaml --model sales --out sales.
 
 Export validates every finding and is all-or-nothing: one unverified or conflicting finding and nothing is written. The model holds the logical dataset and source names and the fields with their Ossie datatypes, and no paths, partitions or descriptions. Keep the findings next to it: they are the physical record, and a consumer must still bind each logical source.
 
-Only when the user asks for a model a consumer can read directly, add `--bind` (unreleased, spec 0009): each `source` becomes `read_parquet('<root>/<path>/<glob>')` for a Parquet file or group of a local path or an S3 prefix. Say before you run it that **the model then discloses the root** (a local path or `s3://bucket/prefix`, never an endpoint, profile or key) and that it is no snapshot (files added later that match the glob are read too). It refuses the whole export for every other kind or store, for a group finding from before this option (inspect it again), for glob characters, and for a column that is empty in a file of another type than the column; report that refusal, do not work around it, and never add `--bind` on your own.
+Only when the user asks for a model a consumer can read directly, add `--bind` (spec 0009): each `source` becomes `read_parquet('<root>/<path>/<glob>')` for a Parquet file or group of a local path or an S3 prefix. Say before you run it that **the model then discloses the root** (a local path or `s3://bucket/prefix`, never an endpoint, profile or key) and that it is no snapshot (files added later that match the glob are read too). It refuses the whole export for every other kind or store, for a group finding from before this option (inspect it again), for glob characters, and for a column that is empty in a file of another type than the column; report that refusal, do not work around it, and never add `--bind` on your own.
 
-Only when the user asks for DuckDB views (unreleased, spec 0011): `lake-discover export duckdb orders.yaml customers.yaml --out catalog.sql` writes one view per verified dataset over the exact file list of its finding, offline and without an extra. `--out catalog.duckdb` writes the same views into a database file and is **the one export that is not offline**: it reads the files' footers, and for S3 it contacts the store, so the user always names `--root` (also for a local root) and the connection options as for `inspect` (they must match the findings, `--connection-ref` included) and DuckDB's `httpfs` must already be installed (it is never downloaded). Say that before you run it. It supports Parquet files and groups, Hive layouts and unpartitioned Delta tables; for anything else, or any case DuckDB would read differently, it refuses the whole export: report that refusal. A view shows the checked state only (new files do not appear).
+Only when the user asks for DuckDB views (spec 0011): `lake-discover export duckdb orders.yaml customers.yaml --out catalog.sql` writes one view per verified dataset over the exact file list of its finding, offline and without an extra. `--out catalog.duckdb` writes the same views into a database file and is **the one export that is not offline**: it reads the files' footers, and for S3 it contacts the store, so the user always names `--root` (also for a local root) and the connection options as for `inspect` (they must match the findings, `--connection-ref` included) and DuckDB's `httpfs` must already be installed (it is never downloaded). Say that before you run it. It supports Parquet files and groups, Hive layouts and unpartitioned Delta tables; for anything else, or any case DuckDB would read differently, it refuses the whole export: report that refusal. A view shows the checked state only (new files do not appear).
 
 ## Credentials
 

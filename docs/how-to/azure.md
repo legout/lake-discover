@@ -6,7 +6,7 @@
 Azure Blob Storage and ADLS Gen2 (through its Blob access) are read with the `azure` extra and the signed-in identity `DefaultAzureCredential` finds. Storage-account keys, SAS tokens and anonymous access are not supported, and the tool never lists your accounts.
 
 ```sh
-uv tool install "lake-discover[azure,parquet]==0.3.1"
+uv tool install "lake-discover[azure,parquet]==0.4.0"
 lake-discover find az://container/warehouse/ --account myaccount --auth azure-default \
   --format parquet --inventory-out inventory.json
 lake-discover inspect az://container/warehouse/ inventory.json --account myaccount --auth azure-default \

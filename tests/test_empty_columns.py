@@ -270,7 +270,7 @@ def test_older_findings_without_the_new_keys_stay_valid_and_forged_ones_are_refu
     old.pop("conflicts")
     for f in old["fields"]:
         f.pop("empty_in"), f.pop("unknown"), f.pop("empty_types", None)
-    validate_finding(old)  # 0.4.0 and earlier: absent keys mean no empty file and no conflict
+    validate_finding(old)  # 0.3.x and earlier: absent keys mean no empty file and no conflict
     forged = json.loads(json.dumps(found))
     column(forged)["empty_in"] = 5  # more empty files than files read
     with pytest.raises(ValueError):
@@ -363,7 +363,7 @@ def test_an_inventory_without_name_families_stays_valid_and_a_malformed_one_is_r
     old = json.loads(json.dumps(inv))
     for c in old["candidates"]:
         c.pop("name_families", None)
-    validate_inventory(old)  # 0.4.0 and earlier
+    validate_inventory(old)  # 0.3.x and earlier
     for bad in (
         {"pattern": "a", "count": 1, "first": "a.parquet"},  # a family has at least two files
         {"pattern": "a", "count": 2},

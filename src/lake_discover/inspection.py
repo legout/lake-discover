@@ -1161,7 +1161,7 @@ def _check_widened(widened: Any, status: str) -> list[dict[str, Any]]:
 def _check_fields(fields: list[dict[str, Any]], keys: list[str], kind: str, read: int) -> None:
     """``read`` is the number of files the columns were read from; a Parquet group counts the files that miss
     each column (``missing_in``, G5) and the files where it is empty (``empty_in``, E2), and a column empty
-    wherever it is present is ``unknown`` and has no type (E3). A finding of 0.4.0 or earlier has none of these."""
+    wherever it is present is ``unknown`` and has no type (E3). A finding of 0.3.x or earlier has none of these."""
     names: set[str] = set()
     for f in fields:
         exact_keys(f, FIELD_KEYS, ("missing_in", "empty_in", "empty_types", "unknown", "widened") if kind == "parquet-group" else (), "field")

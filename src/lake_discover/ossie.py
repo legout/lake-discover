@@ -51,7 +51,7 @@ def bound_source(finding: dict[str, Any]) -> str:
     if exact:
         return "read_parquet('" + (base + path).replace("'", "''") + "')"
     if "selection" not in finding:
-        raise ValueError(f"cannot bind dataset {name!r}: the finding does not record its selection (it is from before 0.5.0); inspect it again; nothing is exported")
+        raise ValueError(f"cannot bind dataset {name!r}: the finding does not record its selection (it is from before 0.4.0); inspect it again; nothing is exported")
     glob = finding["selection"] or "*.parquet"
     if "/" in glob or "**" in glob or any(c in glob for c in "[]\\") or (store == "s3" and any(c in glob for c in "?#")):
         raise ValueError(f"cannot bind dataset {name!r}: its glob is not read by DuckDB as the check read it (only * and ? in a file name; in S3 no ?); nothing is exported")
