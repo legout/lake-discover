@@ -23,9 +23,14 @@ def ossie_name(name: str) -> str:
     return ("c" + derived if derived[0].isdigit() else derived)[:128]
 
 
-def export_ossie(findings: list[dict[str, Any]], *, model: str) -> dict[str, Any]:
+def export_ossie(findings: list[dict[str, Any]], *, model: str, unknown: str = "error") -> dict[str, Any]:
     """One dataset per verified finding, ``name = source`` the logical name; raises ValueError
-    for any invalid input or conflict, so that either the whole model or nothing is produced."""
+    for any invalid input or conflict, so that either the whole model or nothing is produced.
+
+    A column empty in every file read has no type (E3): ``unknown="error"`` (default) refuses the export,
+    ``unknown="skip"`` leaves the column out and names it in the dataset description."""
+    if unknown not in ("error", "skip"):
+        raise ValueError('unknown must be "error" or "skip"')
     if not isinstance(model, str) or not NAME.fullmatch(model):
         raise ValueError("model name must match [A-Za-z_][A-Za-z0-9_]{0,127}")
     if not isinstance(findings, list) or not findings:
@@ -40,9 +45,13 @@ def export_ossie(findings: list[dict[str, Any]], *, model: str) -> dict[str, Any
             raise ValueError(f"dataset name {finding['name']!r} is given more than once")
         used.add(finding["name"].lower())
         fields: list[dict[str, Any]] = []
+        skipped: list[str] = []
         identifiers: set[str] = set()
         for f in finding["fields"]:
             if f.get("unknown"):  # E3: a column empty in every file read has no type to release
+                if unknown == "skip":
+                    skipped.append(f["name"])
+                    continue
                 raise ValueError(f"column {f['name']!r} of dataset {finding['name']!r} is empty in every file read: its type is undetermined; nothing is exported")
             identifier = ossie_name(f["name"])
             if identifier.lower() in identifiers:  # two Parquet names may derive the same identifier; nothing is renamed silently
@@ -55,5 +64,10 @@ def export_ossie(findings: list[dict[str, Any]], *, model: str) -> dict[str, Any
                 field["expression"] = {"sql": f"CAST({quoted} AS VARCHAR)"}
                 field["description"] = f"Widened to STRING: the files hold {', '.join(sources)} and STRING in this column; the values are cast to text."
             fields.append(field)
-        datasets.append({"name": finding["name"], "source": finding["name"], "fields": fields})
+        if not fields:
+            raise ValueError(f"dataset {finding['name']!r} has no column with a type; nothing is exported")
+        dataset: dict[str, Any] = {"name": finding["name"], "source": finding["name"], "fields": fields}
+        if skipped:
+            dataset["description"] = f"Left out, empty in every file read (type undetermined): {', '.join(skipped)}."
+        datasets.append(dataset)
     return {"version": OSSIE_VERSION, "name": model, "datasets": datasets}

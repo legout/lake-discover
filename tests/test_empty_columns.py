@@ -323,3 +323,26 @@ def test_an_inventory_without_name_families_stays_valid_and_a_malformed_one_is_r
     next(c for c in forged["candidates"] if c["path"] == ".")["name_families"] = []  # the root is no marked group
     with pytest.raises(ValueError):
         validate_inventory(forged)
+
+
+# --- unknown="skip": the export leaves an untyped column out and says so ---------------------------------------------
+
+
+def test_unknown_skip_leaves_an_empty_column_out_and_names_it(tmp_path):
+    root, inv = lake(tmp_path, NULLS, NULLS)
+    found = group(root, inv)
+    with pytest.raises(ValueError, match=r"'E'"):
+        export_ossie([found], model="m")  # the default still refuses
+    dataset = export_ossie([found], model="m", unknown="skip")["datasets"][0]
+    assert [f["name"] for f in dataset["fields"]] == ["id"]
+    assert "E" in dataset["description"]
+
+
+def test_unknown_skip_refuses_a_dataset_without_any_typed_column_and_a_bad_value(tmp_path):
+    root, inv = lake(tmp_path, NULLS, NULLS)
+    found = group(root, inv)
+    only = {**found, "fields": [f for f in found["fields"] if f["unknown"]]}
+    with pytest.raises(ValueError):
+        export_ossie([only], model="m", unknown="skip")
+    with pytest.raises(ValueError, match="unknown must be"):
+        export_ossie([found], model="m", unknown="string")
